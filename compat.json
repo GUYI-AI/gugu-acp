@@ -151,7 +151,7 @@
         {
           "version": "1.7.3",
           "upstreamTag": "v0.101.0",
-          "cliFrom": "2.1.332",
+          "cliFrom": "2.1.322",
           "verified": [
             {
               "cli": "2.1.332",
