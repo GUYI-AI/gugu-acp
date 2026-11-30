@@ -47,8 +47,15 @@ function installCli(version) {
   const { cli } = bridgeFile()
   const dir = mkdtempSync(join(tmpdir(), `gugu-acp-cli-`))
   sh(`npm install --prefix "${dir}" --no-audit --no-fund "${cli.npm}@${version}"`, { stdio: 'inherit' })
+  // npm's allowScripts leaves a dependency's install scripts unrun. Claude Code's postinstall is what puts its native
+  // binary in place of `bin/claude.exe`, a stub that only says "native binary not installed": without it every ABC
+  // turn fails on the CLI, not on the bridge (the 2026-11-30 runs). Run it explicitly; a package without one is a no-op.
+  sh(`npm run --prefix "${join(dir, 'node_modules', ...cli.npm.split('/'))}" postinstall --if-present`, { stdio: 'inherit' })
   const bin = join(dir, 'node_modules', '.bin', process.platform === 'win32' ? `${cli.name}.cmd` : cli.name)
   if (!existsSync(bin)) report(`${bridgeName}: CLI ${version} did not install`, `no ${bin}`)
+  // A CLI that cannot report its version cannot be checked against: say so here, not as a bridge failure in ABC.
+  const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', shell: process.platform === 'win32' })
+  if (probe.status !== 0) report(`${bridgeName}: CLI ${version} does not run`, fence(`${probe.stdout ?? ''}${probe.stderr ?? ''}`.slice(-2000)))
   return bin
 }
 
