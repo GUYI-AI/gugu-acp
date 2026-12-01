@@ -1,0 +1,166 @@
+From e0b674e72f241a8721a22cfd9310ea26a62cc5f5 Mon Sep 17 00:00:00 2001
+From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 06:28:24 +0800
+Subject: [PATCH] gugu: a v2 client gets a streamed chunk only when its message
+ is known
+
+Why: Claude Code 2.1.333 with a GLM gateway can stream text deltas without the
+message_start that names their message. The live path then sends a chunk with
+no messageId, and the ACP v2 surface rejects it ("An ACP v2 agent_message_chunk
+needs a messageId"), which the client shows as a failed turn even though the
+answer arrives with the assembled message. For a v2 client, a chunk with no
+known message is now neither streamed nor recorded as streamed; the assembled
+message, which carries the API id, delivers the whole block, as it does for a
+gateway that does not stream. The v2 check stays. A v1 client accepts chunks
+without an id and streams as before.
+
+Upstream: none yet; reproduced through Gugu's model gateway (GLM 5.3 Flash),
+where no message_start reached the bridge before the deltas of the failing turn.
+Drop: when upstream attributes or withholds id-less streamed chunks itself, with
+equivalent coverage.
+---
+ src/acp-agent.ts            | 18 +++++++-
+ src/tests/acp-agent.test.ts | 89 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 106 insertions(+), 1 deletion(-)
+
+diff --git a/src/acp-agent.ts b/src/acp-agent.ts
+index a3d4252..e7bac04 100644
+--- a/src/acp-agent.ts
++++ b/src/acp-agent.ts
+@@ -8297,9 +8297,18 @@ export class ClaudeAcpAgent {
+             // already reached the client as chunks and forward only the
+             // remainder. Each stream (top level or one subagent) keeps its own
+             // record, so a subagent cannot attribute content to another stream.
++            // A text or thinking chunk is attributed to its message by the id
++            // `message_start` carried. Some CLI/gateway pairs stream deltas without
++            // that `message_start` (Claude Code with a GLM gateway, seen on 2.1.333),
++            // so there is no id to give them, and an ACP v2 client requires one.
++            // For a v2 client such chunks are not streamed live and not recorded as
++            // streamed: the consolidated message that follows carries the API id and
++            // delivers the whole block, the same as for a gateway that does not
++            // stream. A v1 client takes chunks without an id, so it streams as before.
++            const unattributed = this.v2 && !currentStreamMessageId;
+             // Contiguous deltas of the same block (same index and type) extend
+             // the current entry; anything else opens a new one.
+-            if (message.event.type === "content_block_delta") {
++            if (message.event.type === "content_block_delta" && !unattributed) {
+               const delta = message.event.delta;
+               const chunk =
+                 delta.type === "text_delta"
+@@ -8343,6 +8352,13 @@ export class ClaudeAcpAgent {
+                 streamedToolInputs,
+               },
+             )) {
++              if (
++                unattributed &&
++                (notification.update.sessionUpdate === "agent_message_chunk" ||
++                  notification.update.sessionUpdate === "agent_thought_chunk")
++              ) {
++                continue;
++              }
+               // Nested text stays internal for an AIR client that does not
+               // get it, like the consolidated subagent message below.
+               if (
+diff --git a/src/tests/acp-agent.test.ts b/src/tests/acp-agent.test.ts
+index e53e113..f984e93 100644
+--- a/src/tests/acp-agent.test.ts
++++ b/src/tests/acp-agent.test.ts
+@@ -17591,6 +17591,95 @@ describe("assembled assistant text fallback", () => {
+     expect(messageChunkTexts(updates)).toEqual(["61"]);
+   });
+ 
++  // An ACP v2 connection's agent: every message/thought chunk must name its message.
++  function createV2AgentWithCapture() {
++    const updates: any[] = [];
++    const mockClient = {
++      sessionUpdate: async (notification: any) => {
++        updates.push(notification);
++      },
++    } as unknown as AcpClient;
++    const agent = new ClaudeAcpAgent(mockClient, { log: () => {}, error: () => {} }, { v2: true });
++    return { agent, updates };
++  }
++
++  function chunkMessageIds(updates: any[]) {
++    return updates
++      .map((n) => n.update)
++      .filter((u) => u.sessionUpdate === "agent_message_chunk" || u.sessionUpdate === "agent_thought_chunk")
++      .map((u) => u.messageId);
++  }
++
++  it("v2: does not stream deltas no message_start attributed; the assembled message delivers them with its id", async () => {
++    const { agent, updates } = createV2AgentWithCapture();
++    // Claude Code 2.1.333 with a GLM gateway: text deltas arrive with no
++    // message_start before them, so there is no id to give them live.
++    injectSession(agent, [
++      textDelta("PELICAN-"),
++      textDelta("4417"),
++      assistantMessage("chatcmpl-no-start", [{ type: "text", text: "PELICAN-4417" }]),
++      result(),
++      idle,
++    ]);
++
++    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
++
++    expect(messageChunkTexts(updates)).toEqual(["PELICAN-4417"]);
++    expect(chunkMessageIds(updates)).toEqual(["chatcmpl-no-start"]);
++  });
++
++  it("v2: does not stream unattributed thinking either; both blocks come once, with the message id", async () => {
++    const { agent, updates } = createV2AgentWithCapture();
++    injectSession(agent, [
++      thinkingDelta("reasoning"),
++      textDelta("answer"),
++      assistantMessage("chatcmpl-no-start-2", [
++        { type: "thinking", thinking: "reasoning", signature: "" },
++        { type: "text", text: "answer" },
++      ]),
++      result(),
++      idle,
++    ]);
++
++    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
++
++    expect(thoughtChunkTexts(updates)).toEqual(["reasoning"]);
++    expect(messageChunkTexts(updates)).toEqual(["answer"]);
++    expect(chunkMessageIds(updates).every((id) => id === "chatcmpl-no-start-2")).toBe(true);
++  });
++
++  it("v2: still streams live, with the message_start id, when the stream carries one", async () => {
++    const { agent, updates } = createV2AgentWithCapture();
++    injectSession(agent, [
++      messageStart("msg-live"),
++      textDelta("hel"),
++      textDelta("lo"),
++      assistantMessage("msg-live", [{ type: "text", text: "hello" }]),
++      result(),
++      idle,
++    ]);
++
++    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
++
++    expect(messageChunkTexts(updates)).toEqual(["hel", "lo"]);
++    expect(chunkMessageIds(updates)).toEqual(["msg-live", "msg-live"]);
++  });
++
++  it("v1: still streams deltas without a message_start, as before", async () => {
++    const { agent, updates } = createMockAgentWithCapture();
++    injectSession(agent, [
++      textDelta("PELICAN-"),
++      textDelta("4417"),
++      assistantMessage("chatcmpl-no-start-v1", [{ type: "text", text: "PELICAN-4417" }]),
++      result(),
++      idle,
++    ]);
++
++    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "hi" }] });
++
++    expect(messageChunkTexts(updates)).toEqual(["PELICAN-", "4417"]);
++  });
++
+   it("dedupes streamed text even when the stream arrives before the user echo", async () => {
+     const { agent, updates } = createMockAgentWithCapture();
+     // Production ordering: the SDK emits the assistant's stream events before it
+-- 
+2.53.0
+
