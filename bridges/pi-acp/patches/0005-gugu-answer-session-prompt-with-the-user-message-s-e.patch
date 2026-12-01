@@ -1,0 +1,340 @@
+From 7b571d9853178a53e82edd9d035a47a7dea5e4d9 Mon Sep 17 00:00:00 2001
+From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 02:45:58 +0000
+Subject: [PATCH] gugu: answer session/prompt with the user message's entry id
+
+Why: Gugu draws a turn from two copies, the live ACP stream and pi's
+session file, and needs one id for the person's message that both
+carry. pi writes every message as a session entry with a stable id,
+but pi-acp's live stream carries no id, so the two copies could only
+be matched by text. pi appends the user message's entry right after
+it emits that message's message_end. On that event the adapter now
+reads the entries appended since its last read (pi RPC get_entries,
+pi >= 0.80.3) and takes the last user message among them as the
+prompt's. It answers session/prompt with that entry id as ACP's
+userMessageId. If the entries cannot be read (an older pi), the
+prompt is answered as before, without an id, and the adapter logs why.
+
+Upstream: none yet. ACP's userMessageId is the standard field for this;
+the change fits upstream as is.
+
+Drop when: upstream pi-acp answers session/prompt with userMessageId.
+---
+ src/acp/agent.ts                              |  8 +-
+ src/acp/session.ts                            | 47 ++++++++++-
+ src/pi-rpc/process.ts                         | 15 ++++
+ .../component/session-prompt-entry-id.test.ts | 84 +++++++++++++++++++
+ test/helpers/fakes.ts                         | 16 +++-
+ 5 files changed, 163 insertions(+), 7 deletions(-)
+ create mode 100644 test/component/session-prompt-entry-id.test.ts
+
+diff --git a/src/acp/agent.ts b/src/acp/agent.ts
+index 2087227..2030a6a 100644
+--- a/src/acp/agent.ts
++++ b/src/acp/agent.ts
+@@ -27,7 +27,7 @@ import {
+   type ForkSessionResponse
+ } from '@agentclientprotocol/sdk'
+ import { getAuthMethods } from './auth.js'
+-import { SessionManager, type PiAcpSession } from './session.js'
++import { SessionManager, type PiAcpSession, type PromptReceipt } from './session.js'
+ import { SessionStore } from './session-store.js'
+ import { PiRpcProcess } from '../pi-rpc/process.js'
+ import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
+@@ -933,14 +933,16 @@ export class PiAcpAgent implements ACPAgent {
+       }
+     }
+ 
+-    const result = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined)
++    const receipt: PromptReceipt = {}
++    const result = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined, receipt)
+ 
+     // ACP StopReason does not include "error"; if pi fails we map to end_turn for now,
+     // unless we know this was a cancellation.
+     const stopReason: StopReason =
+       result === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result
+ 
+-    return { stopReason }
++    // ACP `userMessageId`: pi's own id for the user's message (its session entry), the id its session file keeps.
++    return { stopReason, ...(receipt.userMessageId ? { userMessageId: receipt.userMessageId } : {}) }
+   }
+ 
+   async cancel(params: CancelNotification): Promise<void> {
+diff --git a/src/acp/session.ts b/src/acp/session.ts
+index 979ef82..d65269f 100644
+--- a/src/acp/session.ts
++++ b/src/acp/session.ts
+@@ -44,8 +44,14 @@ type SessionCreateParams = {
+ 
+ export type StopReason = 'end_turn' | 'cancelled' | 'error'
+ 
++/** What pi recorded for a prompt: the id of the session entry holding the user's message. */
++export type PromptReceipt = { userMessageId?: string }
++
+ type PendingTurn = {
+   title?: string
++  receipt?: PromptReceipt
++  /** The read of the prompt's user entry, started at its `message_end`; the turn settles after it. */
++  userEntryRead?: Promise<void>
+   resolve: (reason: StopReason) => void
+   reject: (err: unknown) => void
+ }
+@@ -54,6 +60,7 @@ type QueuedTurn = {
+   message: string
+   images: unknown[]
+   title?: string
++  receipt?: PromptReceipt
+   resolve: (reason: StopReason) => void
+   reject: (err: unknown) => void
+ }
+@@ -308,6 +315,10 @@ export class PiAcpSession {
+   }
+ 
+   private readonly turnQueue: QueuedTurn[] = []
++
++  // The last session entry id already read with `get_entries` (null: the session had none; undefined:
++  // not read yet in this process), so each prompt's user entry is found by reading only what was appended.
++  private entryCursor: string | null | undefined = undefined
+   // Track tool call statuses and ensure they are monotonic (pending -> in_progress -> completed).
+   // Some pi events can arrive out of order (e.g. late toolcall_* deltas after execution starts),
+   // and clients may hide progress if we ever downgrade back to `pending`.
+@@ -370,12 +381,12 @@ export class PiAcpSession {
+     })
+   }
+ 
+-  async prompt(message: string, images: unknown[] = [], title?: string): Promise<StopReason> {
++  async prompt(message: string, images: unknown[] = [], title?: string, receipt?: PromptReceipt): Promise<StopReason> {
+     // pi RPC mode disables slash command expansion, so we do it here.
+     const expandedMessage = expandSlashCommand(message, this.fileCommands)
+ 
+     const turnPromise = new Promise<StopReason>((resolve, reject) => {
+-      const queued: QueuedTurn = { message: expandedMessage, images, title, resolve, reject }
++      const queued: QueuedTurn = { message: expandedMessage, images, title, receipt, resolve, reject }
+ 
+       // If a turn is already running, enqueue.
+       if (this.pendingTurn) {
+@@ -523,6 +534,8 @@ export class PiAcpSession {
+     // delivered before we resolve the ACP `session/prompt` request.
+     await this.publishContextUsage()
+ 
++    await this.pendingTurn?.userEntryRead
++
+     const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
+     this.pendingTurn?.resolve(reason)
+     this.pendingTurn = null
+@@ -602,7 +615,7 @@ export class PiAcpSession {
+     this.cancelRequested = false
+     this.inAgentLoop = false
+ 
+-    this.pendingTurn = { title: t.title, resolve: t.resolve, reject: t.reject }
++    this.pendingTurn = { title: t.title, receipt: t.receipt, resolve: t.resolve, reject: t.reject }
+     void this.maybeAutoTitle(t.title)
+ 
+     // Publish queue depth (0 because we're starting the turn now).
+@@ -641,6 +654,24 @@ export class PiAcpSession {
+     })
+   }
+ 
++  /**
++   * The id of the user entry pi just appended for this prompt: the last user message among the entries appended
++   * since the previous read (earlier ones are an earlier turn's steers; this turn's steers come only after a model
++   * call, well after this read).
++   */
++  private async readPromptEntry(receipt: PromptReceipt): Promise<void> {
++    try {
++      const { entries, leafId } = await this.proc.getEntries(this.entryCursor ?? undefined)
++      this.entryCursor = leafId
++      const user = [...entries].reverse().find(entry => entry.type === 'message' && entry.message?.role === 'user')
++      if (typeof user?.id === 'string' && user.id) receipt.userMessageId = user.id
++    } catch (err) {
++      // An unreadable entry list leaves this prompt without an id; the next read starts over.
++      this.entryCursor = undefined
++      console.error(`[pi-acp] reading the prompt's session entry failed: ${(err as Error)?.message ?? String(err)}`)
++    }
++  }
++
+   private handlePiEvent(ev: PiRpcEvent) {
+     const type = String((ev as any).type ?? '')
+ 
+@@ -970,6 +1001,16 @@ export class PiAcpSession {
+         break
+       }
+ 
++      case 'message_end': {
++        // pi appends a message's session entry right after emitting its `message_end`.
++        // The first user message of a turn is its prompt (later ones are steers).
++        const turn = this.pendingTurn
++        if (turn?.receipt && !turn.userEntryRead && (ev as any).message?.role === 'user') {
++          turn.userEntryRead = this.readPromptEntry(turn.receipt)
++        }
++        break
++      }
++
+       case 'agent_settled': {
+         void this.settleTurn()
+         break
+diff --git a/src/pi-rpc/process.ts b/src/pi-rpc/process.ts
+index 998dab8..33fb74a 100644
+--- a/src/pi-rpc/process.ts
++++ b/src/pi-rpc/process.ts
+@@ -52,6 +52,7 @@ type PiRpcCommand =
+   | { type: 'switch_session'; id?: string; sessionPath: string }
+   // Messages
+   | { type: 'get_messages'; id?: string }
++  | { type: 'get_entries'; id?: string; since?: string }
+   // Commands
+   | { type: 'get_commands'; id?: string }
+ 
+@@ -71,6 +72,9 @@ type PiExtensionUiResponse =
+ 
+ export type PiRpcEvent = Record<string, unknown>
+ 
++/** One entry of pi's session file, as `get_entries` returns it. */
++export type PiSessionEntry = { type?: string; id?: string; message?: { role?: string } }
++
+ /** Maximum wait for an auxiliary context-usage update. */
+ export const SESSION_STATS_TIMEOUT_MS = 1_000
+ 
+@@ -377,6 +381,17 @@ export class PiRpcProcess {
+     return res.data
+   }
+ 
++  /** Session entries in append order (after `since`, when given), and the current leaf entry id. */
++  async getEntries(since?: string): Promise<{ entries: PiSessionEntry[]; leafId: string | null }> {
++    const res = await this.request({ type: 'get_entries', ...(since === undefined ? {} : { since }) })
++    if (!res.success) throw new Error(`pi get_entries failed: ${res.error ?? JSON.stringify(res.data)}`)
++    const data: any = res.data
++    return {
++      entries: Array.isArray(data?.entries) ? data.entries : [],
++      leafId: typeof data?.leafId === 'string' ? data.leafId : null
++    }
++  }
++
+   async getCommands(): Promise<unknown> {
+     const res = await this.request({ type: 'get_commands' })
+     if (!res.success) throw new Error(`pi get_commands failed: ${res.error ?? JSON.stringify(res.data)}`)
+diff --git a/test/component/session-prompt-entry-id.test.ts b/test/component/session-prompt-entry-id.test.ts
+new file mode 100644
+index 0000000..66f10f1
+--- /dev/null
++++ b/test/component/session-prompt-entry-id.test.ts
+@@ -0,0 +1,84 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++import { PiAcpAgent } from '../../src/acp/agent.js'
++import { PiAcpSession, type PromptReceipt } from '../../src/acp/session.js'
++import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
++
++function makeSession() {
++  const proc = new FakePiRpcProcess()
++  const session = new PiAcpSession({
++    sessionId: 's1',
++    cwd: process.cwd(),
++    mcpServers: [],
++    proc: proc as any,
++    conn: asAgentConn(new FakeAgentSideConnection()),
++    fileCommands: []
++  })
++  return { proc, session }
++}
++
++/**
++ * One pi turn. pi appends a message's entry right after emitting its `message_end`, before it reads the next
++ * RPC command, so the fake appends first: a `get_entries` sent on `message_end` already sees the entry.
++ */
++function runTurn(proc: FakePiRpcProcess, userEntry: string, steer?: string) {
++  proc.emit({ type: 'agent_start' })
++  proc.entries.push({ type: 'message', id: userEntry, message: { role: 'user' } })
++  proc.emit({ type: 'message_end', message: { role: 'user', content: 'text' } })
++  if (steer) {
++    proc.entries.push({ type: 'message', id: steer, message: { role: 'user' } })
++    proc.emit({ type: 'message_end', message: { role: 'user', content: 'steer' } })
++  }
++  proc.entries.push({ type: 'message', id: `${userEntry}-answer`, message: { role: 'assistant' } })
++  proc.emit({ type: 'agent_end' })
++  proc.emit({ type: 'agent_settled' })
++}
++
++test('PiAcpSession: a prompt learns the session entry pi appended for its user message', async () => {
++  const { proc, session } = makeSession()
++  proc.entries.push({ type: 'message', id: 'old-user', message: { role: 'user' } })
++
++  const first: PromptReceipt = {}
++  const one = session.prompt('one', [], undefined, first)
++  runTurn(proc, 'u1', 'steer-1')
++  assert.equal(await one, 'end_turn')
++  assert.equal(first.userMessageId, 'u1')
++
++  const second: PromptReceipt = {}
++  const two = session.prompt('two', [], undefined, second)
++  runTurn(proc, 'u2')
++  assert.equal(await two, 'end_turn')
++  assert.equal(second.userMessageId, 'u2')
++
++  // The first read takes the whole list once; each later read only what was appended since (here the
++  // first turn's steer and answer come before the second prompt, and are not its message).
++  assert.deepEqual(proc.getEntriesCalls, [undefined, 'u1'])
++})
++
++test('PiAcpSession: a prompt whose entry cannot be read still ends, without an id', async () => {
++  const { proc, session } = makeSession()
++  proc.getEntriesError = new Error('unknown command: get_entries')
++  const receipt: PromptReceipt = {}
++  const done = session.prompt('one', [], undefined, receipt)
++  runTurn(proc, 'u1')
++  assert.equal(await done, 'end_turn')
++  assert.equal(receipt.userMessageId, undefined)
++})
++
++test('session/prompt answers with userMessageId: the entry id pi keeps for the user message', async () => {
++  const { proc, session } = makeSession()
++  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
++  // Inject the session so restoreSession() finds it without spawning pi.
++  ;(agent as any).sessions = { maybeGet: (id: string) => (id === 's1' ? session : null) }
++
++  const answer = agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text: 'hello' }] } as any)
++  await new Promise(r => setTimeout(r, 0))
++  runTurn(proc, 'u1')
++  assert.deepEqual(await answer, { stopReason: 'end_turn', userMessageId: 'u1' })
++
++  proc.getEntriesError = new Error('unknown command: get_entries')
++  const unread = agent.prompt({ sessionId: 's1', prompt: [{ type: 'text', text: 'again' }] } as any)
++  await new Promise(r => setTimeout(r, 0))
++  runTurn(proc, 'u2')
++  assert.deepEqual(await unread, { stopReason: 'end_turn' })
++})
+diff --git a/test/helpers/fakes.ts b/test/helpers/fakes.ts
+index f6c8651..071bf0a 100644
+--- a/test/helpers/fakes.ts
++++ b/test/helpers/fakes.ts
+@@ -1,5 +1,5 @@
+ import type { AgentSideConnection } from '@agentclientprotocol/sdk'
+-import type { PiRpcEvent, PiSessionStats } from '../../src/pi-rpc/process.js'
++import type { PiRpcEvent, PiSessionEntry, PiSessionStats } from '../../src/pi-rpc/process.js'
+ 
+ type SessionUpdateMsg = Parameters<AgentSideConnection['sessionUpdate']>[0]
+ 
+@@ -79,6 +79,20 @@ export class FakePiRpcProcess {
+     return { messages: [] }
+   }
+ 
++  /** The session file's entries, in append order; `getEntries` answers from them like pi does. */
++  readonly entries: PiSessionEntry[] = []
++  readonly getEntriesCalls: Array<string | undefined> = []
++  /** When set, `getEntries()` rejects with this error. */
++  getEntriesError: unknown = null
++
++  async getEntries(since?: string): Promise<{ entries: PiSessionEntry[]; leafId: string | null }> {
++    this.getEntriesCalls.push(since)
++    if (this.getEntriesError) throw this.getEntriesError
++    const from = since === undefined ? 0 : this.entries.findIndex(entry => entry.id === since) + 1
++    if (since !== undefined && from === 0) throw new Error(`Entry not found: ${since}`)
++    return { entries: this.entries.slice(from), leafId: this.entries.at(-1)?.id ?? null }
++  }
++
+   async getSessionStats(): Promise<PiSessionStats> {
+     this.getSessionStatsCount += 1
+     if (this.sessionStatsError) throw this.sessionStatsError
+-- 
+2.56.0
+
