@@ -168,12 +168,17 @@
         {
           "version": "1.7.4",
           "upstreamTag": "v0.101.0",
-          "cliFrom": "2.1.334",
+          "cliFrom": "2.1.322",
           "verified": [
             {
               "cli": "2.1.334",
               "at": "2026-12-02",
               "how": "abc (CI, upstream v0.101.0)"
+            },
+            {
+              "cli": "2.1.334",
+              "at": "2026-12-01",
+              "how": "product A/B (gpu2, Gugu desktop on ACP v2, GLM 5.3 Flash through Gugu gateway, skill question: published 1.7.3 failed 3/8 turns, 1.7.3 + patch 0020 0/8; Opus 5.5 streaming unchanged)"
             }
           ]
         }
