@@ -164,6 +164,18 @@
               "how": "product A/B (gpu2, gugu GUYI-AI/gugu#4247 at f03fc763: new / resumed / forked sessions, Auto and full access, a non-Claude model through the user's own proxy)"
             }
           ]
+        },
+        {
+          "version": "1.7.4",
+          "upstreamTag": "v0.101.0",
+          "cliFrom": "2.1.334",
+          "verified": [
+            {
+              "cli": "2.1.334",
+              "at": "2026-12-02",
+              "how": "abc (CI, upstream v0.101.0)"
+            }
+          ]
         }
       ]
     }
