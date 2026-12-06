@@ -1,0 +1,121 @@
+From 214db18fde55236ec852a6086e445cfc4cfb37c0 Mon Sep 17 00:00:00 2001
+From: F2J <98064968+shuxueshuxue@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 17:43:06 -0500
+Subject: [PATCH] gugu: find the builtin provider table behind a symlinked
+ ZCode CLI
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+builtinProviderEnv() derives the backend's ZCODE_BUILTIN_PROVIDER_CONFIG_FILE
+from the directory of the CLI entry. It used path.resolve(), which keeps a
+symlink as it is, and it required the entry name itself to end in .cjs/.mjs/.js.
+With `zcode` on PATH as a link to <app>/resources/glm/zcode.cjs, it therefore
+returned {} and the backend was spawned without the table. The packaged CLI's
+own fallback only knows the npm and dev layouts, so app-server exited at boot
+("无法定位 CLI ZCode Built-in Provider Config") and every session died.
+
+The entry is now resolved with realpathSync() before the extension check and
+the directory lookup, the same way the CLI resolves its own fallback.
+
+Why: a host that finds the CLI as a PATH symlink (Gugu takes PATH first) got a
+dead backend with the official ZCode 4.1.2 .deb.
+Upstream: none filed (gugu-acp patches are kept here, see PATCHES.md).
+Drop: when upstream resolves symlinks in builtinProviderEnv().
+---
+ src/backend/resolve.ts                 | 16 ++++++++++----
+ tests/resolve-provider-runtime.test.ts | 30 ++++++++++++++++++++++++--
+ 2 files changed, 40 insertions(+), 6 deletions(-)
+
+diff --git a/src/backend/resolve.ts b/src/backend/resolve.ts
+index 597983f..3507e71 100644
+--- a/src/backend/resolve.ts
++++ b/src/backend/resolve.ts
+@@ -7,7 +7,7 @@
+  * "app-server", "--stdio"]` with an explicit, sqlite-capable Node binary.
+  */
+ 
+-import { existsSync, readdirSync } from "node:fs";
++import { existsSync, readdirSync, realpathSync } from "node:fs";
+ import os from "node:os";
+ import path from "node:path";
+ import process from "node:process";
+@@ -167,9 +167,17 @@ export const PERSONAL_PROVIDER_ENV = "ZCODE_PERSONAL_PROVIDER_CONFIG_FILE";
+  */
+ export function builtinProviderEnv(entryArg?: string): NodeJS.ProcessEnv {
+   const entry = entryArg ?? process.env.ZCODE_BIN ?? discoverZcodeBin();
+-  if (!entry || !/\.(cjs|mjs|js)$/.test(entry)) return {};
+-  const abs = path.resolve(entry);
+-  if (!existsSync(abs)) return {};
++  if (!entry) return {};
++  // The entry may be a symlink, e.g. `~/.local/bin/zcode` -> `<app>/resources/glm/zcode.cjs`.
++  // The provider config sits next to the real file, and the CLI resolves its own
++  // fallback from the real file too, so look where the link points.
++  let abs: string;
++  try {
++    abs = realpathSync(path.resolve(entry));
++  } catch {
++    return {};
++  }
++  if (!/\.(cjs|mjs|js)$/.test(abs)) return {};
+   const dir = path.dirname(abs);
+   const candidates = [
+     path.join(dir, "provider", PROVIDER_CONFIG_NAME),
+diff --git a/tests/resolve-provider-runtime.test.ts b/tests/resolve-provider-runtime.test.ts
+index 7bef165..26c2669 100644
+--- a/tests/resolve-provider-runtime.test.ts
++++ b/tests/resolve-provider-runtime.test.ts
+@@ -15,7 +15,7 @@
+  * tmpdir.
+  */
+ 
+-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
++import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+ import { tmpdir } from "node:os";
+ import path from "node:path";
+ 
+@@ -38,7 +38,8 @@ let scratch: string;
+ let personal: string;
+ 
+ beforeEach(() => {
+-  scratch = mkdtempSync(path.join(tmpdir(), "zcode-bundle-"));
++  // realpath: macOS tmpdir is itself behind a symlink (/var -> /private/var).
++  scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "zcode-bundle-")));
+   process.env.ZCODE_HOME = path.join(scratch, "data");
+   personal = path.join(process.env.ZCODE_HOME, "v2", "provider_config.json");
+ });
+@@ -137,6 +138,31 @@ describe("builtinProviderEnv", () => {
+     });
+   });
+ 
++  it("follows a symlinked entry to the bundle it points into (a `zcode` link on PATH)", () => {
++    const root = path.join(scratch, "opt", "ZCode", "resources");
++    const real = makeAppBundle(root);
++    const bin = path.join(scratch, "home", ".local", "bin");
++    mkdirSync(bin, { recursive: true });
++    const link = path.join(bin, "zcode");
++    symlinkSync(real, link);
++    process.env.ZCODE_BIN = link;
++
++    expect(builtinProviderEnv()).toEqual({
++      [BUILTIN_PROVIDER_ENV]: path.join(root, "config", "provider", "zcode-builtin.json"),
++      [PERSONAL_PROVIDER_ENV]: personal,
++    });
++  });
++
++  it("returns {} for a symlink to a non-JS program (the desktop app linked as /usr/bin/zcode)", () => {
++    const app = path.join(scratch, "opt", "ZCode", "zcode");
++    mkdirSync(path.dirname(app), { recursive: true });
++    writeFileSync(app, "ELF");
++    const link = path.join(scratch, "zcode");
++    symlinkSync(app, link);
++
++    expect(builtinProviderEnv(link)).toEqual({});
++  });
++
+   it("returns {} when no provider config exists anywhere (old CLI, PATH install)", () => {
+     const root = scratch;
+     const entry = path.join(root, "zcode.cjs");
+-- 
+2.43.0
+
