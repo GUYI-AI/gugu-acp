@@ -86,6 +86,13 @@ Measurements behind each patch: gugu-base `notes/2026-10-16-zcode-harness/` (ZCo
 - **Upstream code**: `src/handlers/extensions.ts` `setMode()` and `src/config/options.ts` `setConfigOption()` (both used to call the backend `session/setMode` directly), `src/server.ts` (new `promptedSessions`), `src/handlers/session.ts` `runPrompt()`. Tests: `tests/set-config-option-plan.test.ts` (three cases: starts in plan via either path → build underneath; mid-session → unchanged); `tests/set-mode-alias.test.ts` "camelCase extension spelling" now reads the last setMode call, since a fresh session gets the build call first.
 - **Check on upgrade**: does upstream pick a non-yolo mode to return to when a session starts in plan, or expose the pre-plan mode? If so, drop the patch. Also check that ExitPlanMode still returns to `settings.mode`.
 
+## 0010 Find the builtin provider table behind a symlinked CLI
+
+- **What**: `builtinProviderEnv()` resolves the CLI entry (`ZCODE_BIN`, or the discovered one) with `realpathSync()` before it checks the `.cjs/.mjs/.js` extension and looks for `provider/` or `../config/provider/` next to it.
+- **Why**: the ZCode desktop app hands its CLI `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE=<resources>/config/provider/zcode-builtin.json`. The packaged CLI cannot find that file on its own: its fallback only knows the npm and dev layouts. So the bridge sets the variable, and before this patch it worked out the directory from the entry path as given. With `zcode` on PATH as a symlink to `<app>/resources/glm/zcode.cjs` (Gugu takes PATH first), the bridge sent nothing, `app-server` exited at boot with `无法定位 CLI ZCode Built-in Provider Config`, and Gugu showed "zcode backend reader exited (backend dead)". Measured with the ZCode 4.1.2 `.deb` on Linux; the CLI itself resolves symlinks for its own fallback.
+- **Upstream code**: `src/backend/resolve.ts` `builtinProviderEnv()`. Tests: `tests/resolve-provider-runtime.test.ts` (a `zcode` link on PATH into a bundle; a link to the non-JS desktop app still gives `{}`; the scratch dir is realpath'd because the macOS tmpdir is a symlink).
+- **Check on upgrade**: does upstream resolve symlinks in `builtinProviderEnv()` itself? If so, drop the patch.
+
 ## Upgrade checklist
 
 1. `node scripts/build.mjs zcode-acp --tag <new tag>`. A patch that no longer applies stops the build (exit 3).
