@@ -86,6 +86,12 @@ Measurements behind each patch: gugu-base `notes/2026-10-16-zcode-harness/` (ZCo
 - **Upstream code**: `src/handlers/extensions.ts` `setMode()` and `src/config/options.ts` `setConfigOption()` (both used to call the backend `session/setMode` directly), `src/server.ts` (new `promptedSessions`), `src/handlers/session.ts` `runPrompt()`. Tests: `tests/set-config-option-plan.test.ts` (three cases: starts in plan via either path → build underneath; mid-session → unchanged); `tests/set-mode-alias.test.ts` "camelCase extension spelling" now reads the last setMode call, since a fresh session gets the build call first.
 - **Check on upgrade**: does upstream pick a non-yolo mode to return to when a session starts in plan, or expose the pre-plan mode? If so, drop the patch. Also check that ExitPlanMode still returns to `settings.mode`.
 
+## 0010 Allow Windows sessions to finish initializing client MCP servers
+
+ZCode 4.2.0 on Windows returned a session ID in 15.618 seconds with three HTTP MCP servers. The previous 15-second override timed out twice at 15.058 and 15.008 seconds. Both the initial create and the guarded-mode compatibility retry now use the transport’s bounded 30-second default. Backend errors and reader exits still settle the pending request immediately.
+
+**Check on upgrade**. Drop this patch when upstream lets both creates run through the measured initialization time while preserving a deadline and immediate backend failures.
+
 ## Upgrade checklist
 
 1. `node scripts/build.mjs zcode-acp --tag <new tag>`. A patch that no longer applies stops the build (exit 3).

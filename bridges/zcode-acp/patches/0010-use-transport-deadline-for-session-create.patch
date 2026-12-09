@@ -1,0 +1,39 @@
+From fb9852672808803c80ba8f8f849d8faf2faf30e6 Mon Sep 17 00:00:00 2001
+From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 06:12:18 +0000
+Subject: [PATCH] Use the transport deadline for session creation
+
+With three client MCP servers on Windows, ZCode 4.2.0 returned a session ID after 15.618s. The 15s override terminated two requests at 15.058s and 15.008s. Use the existing bounded 30s request and its reader-exit/error handling for both create paths.
+
+Upstream: local patch against v0.72.0. Drop once upstream permits these MCP-bearing creates to complete with a bounded deadline.
+---
+ src/handlers/session.ts | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/src/handlers/session.ts b/src/handlers/session.ts
+index d5d40a1..0973f11 100644
+--- a/src/handlers/session.ts
++++ b/src/handlers/session.ts
+@@ -795,7 +795,9 @@ export async function ensureRealSession(
+         log(`session/create carrying ${remembered.length} remembered client MCP server(s)`);
+       }
+     }
+-    let resp = await backend.request(server.nextId(), "session/create", createParams, 15000);
++    // Client MCP initialization can take longer than 15s on Windows. Use the
++    // transport deadline on both create paths so a backend exit still fails immediately.
++    let resp = await backend.request(server.nextId(), "session/create", createParams);
+     if (resp.error && createParams.mode === "guarded" && rejectsModeGuarded(resp.error.message)) {
+       // 3.15.1's `guarded` on a pre-3.15 backend: the strict mode enum rejects
+       // it and the whole create dies. Retry without the mode key (the backend
+@@ -804,7 +806,7 @@ export async function ensureRealSession(
+       warn('session/create: backend rejects mode "guarded" — retrying with its default mode');
+       const rest = { ...createParams };
+       delete rest.mode;
+-      resp = await backend.request(server.nextId(), "session/create", rest, 15000);
++      resp = await backend.request(server.nextId(), "session/create", rest);
+     }
+     if (resp.error) {
+       throw new Error(`zcode create failed: ${resp.error.message ?? ""}`);
+-- 
+2.43.0
+
