@@ -1,0 +1,189 @@
+From eda637085be6e702d57d091577c674673b73dac0 Mon Sep 17 00:00:00 2001
+From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 06:54:48 -0800
+Subject: [PATCH] gugu: a typed /effort moves the effort the client shows
+
+Why: The effort a client shows comes from the session's config option, which
+moves when the client picks a level and when the model changes. A user can also
+type "/effort high" in the conversation. The CLI applies it, but no message it
+sends carries the new level, so the client keeps showing the old one while the
+session runs on another. When the turn of a typed /effort ends, the bridge now
+asks the CLI which effort is in force (the getSettings read that session
+creation already makes) and, if it differs from the shown one, sends it through
+updateConfigOption, the path the picker uses. A level the CLI rejects changes
+nothing. Other turns ask nothing extra.
+
+Upstream: none yet; reproduced with the bridge and the Claude CLI over stdio.
+Drop: when upstream updates the effort config option after a typed /effort, or
+the CLI reports the effort in force on its messages.
+---
+ src/acp-agent.ts            | 32 +++++++++++++++++++++++
+ src/session-ultracode.ts    |  5 +++-
+ src/tests/acp-agent.test.ts | 51 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 87 insertions(+), 1 deletion(-)
+
+diff --git a/src/acp-agent.ts b/src/acp-agent.ts
+index e7bac04..5d22644 100644
+--- a/src/acp-agent.ts
++++ b/src/acp-agent.ts
+@@ -885,6 +885,8 @@ type Turn = {
+    *  so the consumer can't promote them via the replay; it falls back to
+    *  promoting the queue head when the result arrives. */
+   isLocalOnlyCommand: boolean;
++  /** Gugu: the level of a typed `/effort <level>` prompt. */
++  typedEffort?: string;
+   /** Whitespace-normalized text this turn delivered as live `notice` updates
+    *  (SDK `informational` frames on the notice lane). A hook-blocked turn's
+    *  result repeats the block reason verbatim with zero output tokens; the
+@@ -4191,6 +4193,8 @@ export class ClaudeAcpAgent {
+     const isLocalOnlyCommand =
+       firstText.startsWith("/") && LOCAL_ONLY_COMMANDS.has(firstText.split(" ", 1)[0]);
+ 
++    const typedEffort = /^\/effort\s+(\S+)\s*$/i.exec(firstText)?.[1]?.toLowerCase();
++
+     const fileChangeReport = session.fileChangeReporter?.request(params._meta);
+ 
+     const localCommand = this.localCommandMarkdown(params);
+@@ -4245,6 +4249,7 @@ export class ClaudeAcpAgent {
+       promptUuid,
+       events,
+       isLocalOnlyCommand,
++      ...(typedEffort ? { typedEffort } : {}),
+       ...(localCommand ? { localCommand } : {}),
+       ...(localCommandAbort ? { localCommandAbort } : {}),
+       ...(fileChangeReport ? { fileChangeReport } : {}),
+@@ -7392,6 +7397,13 @@ export class ClaudeAcpAgent {
+               if (!isAutonomousResult) {
+                 recordResultForOrphanCommands();
+                 await ensureActiveTurn(message.user_message_uuid, message.user_message_uuids);
++                if (session.activeTurn?.typedEffort) {
++                  await this.syncTypedEffort(
++                    params.sessionId,
++                    session,
++                    session.activeTurn.typedEffort,
++                  );
++                }
+                 // A result that names a steer consumed it (see
+                 // Turn.steeredEchoes), so the steered work is done: retire
+                 // its echo — the CLI may never have replayed it — and, with
+@@ -12048,6 +12060,26 @@ export class ClaudeAcpAgent {
+     }
+   }
+ 
++  /** Gugu: show the effort a typed `/effort <level>` set. The CLI reports such a
++   *  change on no message, so ask it, and take the level it accepted through
++   *  the same path as the picker. */
++  private async syncTypedEffort(sessionId: string, session: Session, typed: string): Promise<void> {
++    const report = await readUltracodeSettings(session.query);
++    if (!report) return;
++    // A level the CLI refused leaves its effort, and the option, as they were.
++    const accepted = typed === "auto" ? "default" : report.effort === typed ? typed : undefined;
++    const value = report.requested ? ULTRACODE_EFFORT_ID : accepted;
++    const option = session.configOptions.find((o) => o.id === EFFORT_CONFIG_ID);
++    if (!value || option?.type !== "select" || option.currentValue === value) return;
++    if (!option.options.some((row) => "value" in row && row.value === value)) return;
++    try {
++      await this.updateConfigOption(sessionId, EFFORT_CONFIG_ID, value);
++    } catch (err) {
++      // On the consumer loop, as in syncModelAfterExternalSwitch: never throw.
++      this.logger.error(`Failed to show the typed effort "${typed}":`, err);
++    }
++  }
++
+   /** Replace the Fast mode option in `session.configOptions` so it reflects
+    *  `enabled` (and the client's current boolean-capability). A no-op when the
+    *  option isn't present, so callers must confirm the current model surfaces
+diff --git a/src/session-ultracode.ts b/src/session-ultracode.ts
+index c107aef..ceff7b7 100644
+--- a/src/session-ultracode.ts
++++ b/src/session-ultracode.ts
+@@ -22,13 +22,15 @@ export type UltracodeSettingsReport = {
+   /** Ultracode is turned on for the session, whether or not it can take
+    *  effect on the current model. */
+   requested?: boolean;
++  /** Gugu: the effort level the session runs at (`applied.effort`). */
++  effort?: string;
+ };
+ 
+ // `Query.getSettings()` exists at runtime (sdk.mjs) but is missing from the
+ // SDK's type declarations as of 0.3.318.
+ type GetSettingsQuery = Query & {
+   getSettings?: () => Promise<{
+-    applied?: { ultracodeAvailable?: unknown; ultracodeRequested?: unknown };
++    applied?: { ultracodeAvailable?: unknown; ultracodeRequested?: unknown; effort?: unknown };
+   }>;
+ };
+ 
+@@ -47,6 +49,7 @@ export async function readUltracodeSettings(
+         typeof applied?.ultracodeAvailable === "boolean" ? applied.ultracodeAvailable : undefined,
+       requested:
+         typeof applied?.ultracodeRequested === "boolean" ? applied.ultracodeRequested : undefined,
++      effort: typeof applied?.effort === "string" ? applied.effort : undefined,
+     };
+   } catch {
+     return undefined;
+diff --git a/src/tests/acp-agent.test.ts b/src/tests/acp-agent.test.ts
+index f984e93..6b5d42b 100644
+--- a/src/tests/acp-agent.test.ts
++++ b/src/tests/acp-agent.test.ts
+@@ -11271,6 +11271,57 @@ describe("stop reason propagation", () => {
+     );
+   });
+ 
++  it.each([
++    ["/effort high", "default", { effort: "high" }, "high"],
++    ["/effort low", "high", { effort: "low" }, "low"],
++    ["/effort auto", "high", { effort: "high" }, "default"],
++    ["/effort ultracode", "default", { effort: "medium", ultracodeRequested: true }, "ultracode"],
++    ["/effort nonsense", "high", { effort: "high" }, undefined],
++    ["/effort high", "high", { effort: "high" }, undefined],
++    ["/effort high please", "default", { effort: "high" }, undefined],
++    ["test", "default", { effort: "high" }, undefined],
++  ])("shows the effort a typed %s sets (from %s)", async (text, shown, applied, next) => {
++    const updates: any[] = [];
++    const agent = new ClaudeAcpAgent(
++      { sessionUpdate: async (n: any) => void updates.push(n) } as unknown as AcpClient,
++      { log: () => {}, error: () => {} },
++    );
++    const input = new Pushable<any>();
++    async function* messageGenerator() {
++      const { value: userMessage } = await input[Symbol.asyncIterator]().next();
++      yield { ...userMessage, session_id: "test-session", isReplay: true };
++      yield createResultMessage({ subtype: "success", stop_reason: null, is_error: false });
++      yield { type: "system", subtype: "session_state_changed", state: "idle" };
++    }
++    const getSettings = vi.fn(async () => ({ applied }));
++    const options = ["default", "low", "medium", "high", "ultracode"];
++    agent.sessions["test-session"] = mockSessionState({
++      query: Object.assign(wrapQuery(messageGenerator()), {
++        getSettings,
++        applyFlagSettings: vi.fn(async () => {}),
++      }),
++      input,
++      configOptions: [
++        {
++          id: "effort",
++          name: "Effort",
++          type: "select",
++          currentValue: shown,
++          options: options.map((value) => ({ value, name: value })),
++        },
++      ],
++    });
++
++    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text }] });
++
++    expect(getSettings).toHaveBeenCalledTimes(/^\/effort \S+$/.test(text) ? 1 : 0);
++    expect(
++      updates
++        .filter((n) => n.update.sessionUpdate === "config_option_update")
++        .map((n) => n.update.configOptions[0].currentValue),
++    ).toEqual(next ? [next] : []);
++  });
++
+   it("does not fold a task-notification result's tokens into an already-active turn's usage", async () => {
+     const agent = createMockAgent();
+ 
+-- 
+2.43.0
+
