@@ -181,6 +181,18 @@
               "how": "product A/B (gpu2, Gugu desktop on ACP v2, GLM 5.3 Flash through Gugu gateway, skill question: published 1.7.3 failed 3/8 turns, 1.7.3 + patch 0020 0/8; Opus 5.5 streaming unchanged)"
             }
           ]
+        },
+        {
+          "version": "1.7.5",
+          "upstreamTag": "v0.101.0",
+          "cliFrom": "2.1.322",
+          "verified": [
+            {
+              "cli": "2.1.334",
+              "at": "2026-12-12",
+              "how": "abc (wenclaude, build of main 99c8b931 = the published 1.7.5, model through the machine's Claude login)"
+            }
+          ]
         }
       ]
     }
