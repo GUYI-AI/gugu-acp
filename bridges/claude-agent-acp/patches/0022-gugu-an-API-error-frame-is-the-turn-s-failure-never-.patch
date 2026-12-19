@@ -1,4 +1,4 @@
-From c87160108c56a2e6bf02590c4b3224f8dd709507 Mon Sep 17 00:00:00 2001
+From 34b26db2a862e4b2be53d446752a0b5c5f53bbe3 Mon Sep 17 00:00:00 2001
 From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
 Date: Sat, 19 Dec 2026 13:59:24 +0000
 Subject: [PATCH] gugu: an API error frame is the turn's failure, never an
@@ -19,9 +19,9 @@ Upstream: none yet (upstream keeps the legacy transcript behaviour on purpose).
 Drop: when upstream stops sending the error frame as agent text to clients
 without the AIR sessionFailure capability.
 ---
- src/acp-agent.ts            | 22 +++++++++++++---------
- src/tests/acp-agent.test.ts | 29 +++++++++++++++++++++++++++++
- 2 files changed, 42 insertions(+), 9 deletions(-)
+ src/acp-agent.ts            | 22 ++++++++-------
+ src/tests/acp-agent.test.ts | 53 ++++++++++++++++++++-----------------
+ 2 files changed, 42 insertions(+), 33 deletions(-)
 
 diff --git a/src/acp-agent.ts b/src/acp-agent.ts
 index 15822d9..5d58f66 100644
@@ -74,7 +74,7 @@ index 15822d9..5d58f66 100644
                break;
              }
 diff --git a/src/tests/acp-agent.test.ts b/src/tests/acp-agent.test.ts
-index efa1249..afa96ad 100644
+index efa1249..6eb9e8e 100644
 --- a/src/tests/acp-agent.test.ts
 +++ b/src/tests/acp-agent.test.ts
 @@ -12239,6 +12239,35 @@ describe("stop reason propagation", () => {
@@ -113,6 +113,37 @@ index efa1249..afa96ad 100644
    it("classifies a live synthetic spend limit as exhausted quota", async () => {
      const updates: SessionNotification[] = [];
      const agent = new ClaudeAcpAgent(
+@@ -12319,30 +12348,6 @@ describe("stop reason propagation", () => {
+     expect(agent.sessions["test-session"].contextUsedTokens).toBe(170910);
+   });
+ 
+-  it("preserves live usage-limit prose for clients without typed failures", async () => {
+-    const updates: SessionNotification[] = [];
+-    const agent = new ClaudeAcpAgent(
+-      {
+-        sessionUpdate: async (update: SessionNotification) => updates.push(update),
+-      } as unknown as AcpClient,
+-      { log: () => {}, error: () => {} },
+-    );
+-    injectSession(agent, [
+-      createUsageLimitAssistantError(),
+-      createResultMessage({
+-        subtype: "success",
+-        stop_reason: "end_turn",
+-        is_error: true,
+-        result: "provider detail",
+-      }),
+-    ]);
+-
+-    await expect(
+-      agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
+-    ).rejects.toThrow("provider detail");
+-    expect(JSON.stringify(updates)).toContain("individual spend limit");
+-  });
+-
+   it.each([
+     ["error_max_budget_usd", "limit"],
+     ["error_max_turns", "limit"],
 -- 
 2.43.0
 
