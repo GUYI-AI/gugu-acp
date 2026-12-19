@@ -1,0 +1,149 @@
+From 34b26db2a862e4b2be53d446752a0b5c5f53bbe3 Mon Sep 17 00:00:00 2001
+From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 13:59:24 +0000
+Subject: [PATCH] gugu: an API error frame is the turn's failure, never an
+ agent message
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Why: Claude Code writes a usage-limit or API error as a synthetic assistant
+line (isApiErrorMessage) that its record keeps as the turn's failure. The
+bridge forwarded that line as an agent_message_chunk to every client that did
+not negotiate AIR session failures, so Gugu drew a message its record reader
+(which keeps the line as the turn's outcome) cannot give back: after the turn
+the bubble became 'Original text not here … not found in transcript file'.
+The rejection already carries the failure; it now carries the frame's own
+text, as the AIR title does.
+Upstream: none yet (upstream keeps the legacy transcript behaviour on purpose).
+Drop: when upstream stops sending the error frame as agent text to clients
+without the AIR sessionFailure capability.
+---
+ src/acp-agent.ts            | 22 ++++++++-------
+ src/tests/acp-agent.test.ts | 53 ++++++++++++++++++++-----------------
+ 2 files changed, 42 insertions(+), 33 deletions(-)
+
+diff --git a/src/acp-agent.ts b/src/acp-agent.ts
+index 15822d9..5d58f66 100644
+--- a/src/acp-agent.ts
++++ b/src/acp-agent.ts
+@@ -7964,7 +7964,10 @@ export class ClaudeAcpAgent {
+                   if (message.is_error) {
+                     await failActiveWithSessionFailure(
+                       providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
+-                      internalErrorForClient(errorKindData(lastAssistantError), message.result),
++                      internalErrorForClient(
++                        errorKindData(lastAssistantError),
++                        lastAssistantFailureTitle ?? message.result,
++                      ),
+                       lastAssistantFailureTitle ?? message.result,
+                     );
+                     break;
+@@ -8032,7 +8035,7 @@ export class ClaudeAcpAgent {
+                       providerFailureCategory(lastAssistantError, lastAssistantWasUsageLimit),
+                       internalErrorForClient(
+                         errorKindData(lastAssistantError),
+-                        message.errors.join(", ") || message.subtype,
++                        lastAssistantFailureTitle ?? (message.errors.join(", ") || message.subtype),
+                       ),
+                       lastAssistantFailureTitle ?? (message.errors.join(", ") || message.subtype),
+                     );
+@@ -8721,16 +8724,17 @@ export class ClaudeAcpAgent {
+               break;
+             }
+ 
+-            // AIR receives this provider condition on the terminal prompt
+-            // response as a typed failure whose title is the exact assistant
+-            // error text captured above. Do not duplicate that text as an
+-            // ordinary assistant message; legacy clients retain the historical
+-            // transcript behavior.
++            // Every client receives this provider condition on the terminal
++            // prompt response, whose title (AIR) or rejection detail (others)
++            // is the exact assistant error text captured above. Do not
++            // duplicate that text as an ordinary assistant message: Claude
++            // Code's record keeps the line as the turn's failure, not as words
++            // the agent said, so a client that draws it as a message holds a
++            // message the record cannot give back.
+             if (
+               message.type === "assistant" &&
+               message.parent_tool_use_id === null &&
+-              (message.error || isSyntheticUsageLimitMessage(message.message)) &&
+-              supportsAirSessionFailures(this.clientCapabilities)
++              (message.error || isSyntheticUsageLimitMessage(message.message))
+             ) {
+               break;
+             }
+diff --git a/src/tests/acp-agent.test.ts b/src/tests/acp-agent.test.ts
+index efa1249..6eb9e8e 100644
+--- a/src/tests/acp-agent.test.ts
++++ b/src/tests/acp-agent.test.ts
+@@ -12239,6 +12239,35 @@ describe("stop reason propagation", () => {
+     expect(JSON.stringify(updates)).not.toContain("Claude request failed.");
+   });
+ 
++  it("keeps a live synthetic spend limit out of a legacy client's messages and on its rejection", async () => {
++    const updates: SessionNotification[] = [];
++    const agent = new ClaudeAcpAgent(
++      {
++        sessionUpdate: async (update: SessionNotification) => updates.push(update),
++      } as unknown as AcpClient,
++      { log: () => {}, error: () => {} },
++    );
++    injectSession(agent, [
++      createUsageLimitAssistantError(),
++      createResultMessage({
++        subtype: "success",
++        stop_reason: "end_turn",
++        is_error: true,
++        result: "private provider detail",
++      }),
++    ]);
++
++    await expect(
++      agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
++    ).rejects.toMatchObject({
++      data: { errorKind: "rate_limit" },
++      message: expect.stringContaining(
++        "You've hit your individual spend limit · run /usage-credits to ask your admin for a higher limit",
++      ),
++    });
++    expect(JSON.stringify(updates)).not.toContain("agent_message_chunk");
++  });
++
+   it("classifies a live synthetic spend limit as exhausted quota", async () => {
+     const updates: SessionNotification[] = [];
+     const agent = new ClaudeAcpAgent(
+@@ -12319,30 +12348,6 @@ describe("stop reason propagation", () => {
+     expect(agent.sessions["test-session"].contextUsedTokens).toBe(170910);
+   });
+ 
+-  it("preserves live usage-limit prose for clients without typed failures", async () => {
+-    const updates: SessionNotification[] = [];
+-    const agent = new ClaudeAcpAgent(
+-      {
+-        sessionUpdate: async (update: SessionNotification) => updates.push(update),
+-      } as unknown as AcpClient,
+-      { log: () => {}, error: () => {} },
+-    );
+-    injectSession(agent, [
+-      createUsageLimitAssistantError(),
+-      createResultMessage({
+-        subtype: "success",
+-        stop_reason: "end_turn",
+-        is_error: true,
+-        result: "provider detail",
+-      }),
+-    ]);
+-
+-    await expect(
+-      agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
+-    ).rejects.toThrow("provider detail");
+-    expect(JSON.stringify(updates)).toContain("individual spend limit");
+-  });
+-
+   it.each([
+     ["error_max_budget_usd", "limit"],
+     ["error_max_turns", "limit"],
+-- 
+2.43.0
+
