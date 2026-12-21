@@ -1,4 +1,4 @@
-From 3f324b01ee6c53d6b5314d62abb177c4dc851fb2 Mon Sep 17 00:00:00 2001
+From e9db6ed7aa8fe6f8fd1e9688b33c509e3bc6e0d4 Mon Sep 17 00:00:00 2001
 From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
 Date: Mon, 21 Dec 2026 01:51:37 +0000
 Subject: [PATCH] gugu: retain the provider explanation on an auth rejection
@@ -13,7 +13,8 @@ without sending an additional assistant message.
 ---
  src/acp-agent.ts            | 10 ++++-----
  src/tests/acp-agent.test.ts | 43 ++++++++++++++++++++++++++++++++-----
- 2 files changed, 43 insertions(+), 10 deletions(-)
+ src/tests/acp-v2.test.ts    | 10 ++++-----
+ 3 files changed, 48 insertions(+), 15 deletions(-)
 
 diff --git a/src/acp-agent.ts b/src/acp-agent.ts
 index 5d58f66..1e921ec 100644
@@ -123,3 +124,36 @@ index 6eb9e8e..88c7aef 100644
    it("does not treat a successful answer mentioning /login as auth_required", async () => {
      const updates: SessionNotification[] = [];
      const agent = new ClaudeAcpAgent(
+diff --git a/src/tests/acp-v2.test.ts b/src/tests/acp-v2.test.ts
+index 28af6b8..fd672a5 100644
+--- a/src/tests/acp-v2.test.ts
++++ b/src/tests/acp-v2.test.ts
+@@ -2580,9 +2580,10 @@ describe("ACP v2 prompts", () => {
+     });
+   });
+ 
+-  it("keeps the auth_required code of a turn that fails for a missing login", async () => {
++  it("keeps the sign-in code and the CLI explanation on the failed turn", async () => {
++    const explanation = "Not logged in · Please run /login";
+     scriptTurns(async function* (options) {
+-      yield result(options, { is_error: true, result: "Not logged in · Please run /login" });
++      yield result(options, { is_error: true, result: explanation });
+     });
+     const client = v2Client();
+     await client.app.connectWith(connectRouter(), async (agent) => {
+@@ -2593,13 +2594,12 @@ describe("ACP v2 prompts", () => {
+       await client.authUpdate(1);
+     });
+ 
+-    // The code starts the client's sign-in, which owns the login UI, so the
+-    // message does not say to run /login.
++    // Sign-in is still driven by the code. The terminal update keeps the CLI's words.
+     expect(client.updates("state_update").at(-1)).toMatchObject({
+       stopReason: "error",
+       error: {
+         code: v1.RequestError.authRequired().code,
+-        message: "Authentication required",
++        message: v1.RequestError.authRequired(undefined, explanation).message,
+       },
+     });
+   });
