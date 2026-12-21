@@ -1,0 +1,578 @@
+From 553d015d8cf481e653d2e4bf9f9c0b084025262c Mon Sep 17 00:00:00 2001
+From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:17:48 +0000
+Subject: [PATCH] gugu: a compaction names its transcript line
+
+Why: the compaction entity's id is the uuid of Claude Code's `compacting`
+status frame, which is never written to the transcript. A client that reads
+the transcript (Gugu folds its session view from it) keys the compaction by
+the `compact_boundary` line's uuid, so the two never matched: every
+compacted Claude session reopened with "Original text not here" at its
+compactions (GUYI-AI/gugu-dev#2927). The terminal `compaction_update` now
+names that line under `_meta["_claude/transcriptUuid"]`: the boundary frame's
+uuid, or for a failed /compact the uuid of its error output (a synthetic
+assistant frame or `local_command_output`), which is the transcript line
+that records the failure. A compaction the transcript does not record (a
+failed automatic one, a cancelled one) names none. Replay names none either:
+`getSessionMessages` returns no boundary line.
+
+Upstream: no corresponding PR. Drop when the session-compaction RFD lets an
+agent say which record line holds a compaction, or when upstream keys the
+entity by the boundary uuid.
+---
+ src/acp-agent.ts                              |  14 ++-
+ src/context-compaction.ts                     |  68 +++++++++--
+ src/tests/acp-agent.test.ts                   |  49 ++++++++
+ .../__snapshots__/air/compaction-update.jsonl |   2 +-
+ .../__snapshots__/v2/compaction-legacy.jsonl  |   2 +-
+ .../__snapshots__/v2/compaction-update.jsonl  |   2 +-
+ src/tests/acp-scenarios/compare.ts            |  34 +++++-
+ src/tests/context-compaction.test.ts          | 115 ++++++++++++++++--
+ 8 files changed, 257 insertions(+), 29 deletions(-)
+
+diff --git a/src/acp-agent.ts b/src/acp-agent.ts
+index 1e921ec..16304e3 100644
+--- a/src/acp-agent.ts
++++ b/src/acp-agent.ts
+@@ -5035,7 +5035,7 @@ export class ClaudeAcpAgent {
+         if (
+           !claudeMeta?.parentToolUseId &&
+           update.content.type === "text" &&
+-          compaction.consumeDuplicateErrorOutput(update.content.text)
++          (await compaction.consumeDuplicateErrorOutput(update.content.text))
+         ) {
+           return;
+         }
+@@ -6546,7 +6546,7 @@ export class ClaudeAcpAgent {
+                         idleCompaction: session.idleCompaction?.isCompacting,
+                       })
+                     : {},
+-                  true,
++                  message.uuid,
+                 );
+                 const usedTokens = compactMetadata?.post_tokens ?? 0;
+                 lastAssistantUsage = null;
+@@ -6563,7 +6563,7 @@ export class ClaudeAcpAgent {
+                 break;
+               }
+               case "local_command_output": {
+-                if (compaction.consumeDuplicateErrorOutput(message.content)) {
++                if (await compaction.consumeDuplicateErrorOutput(message.content, message.uuid)) {
+                   break;
+                 }
+                 const commandTurn = session.activeTurn ?? firstUnsettledQueuedTurn();
+@@ -8573,6 +8573,12 @@ export class ClaudeAcpAgent {
+               message.message.model === "<synthetic>" &&
+               compaction.hasDeliveredOutput
+             ) {
++              // A failed /compact's error arrives here as this frame, whose
++              // UUID is the transcript line that records the failure.
++              await compaction.consumeDuplicateErrorOutput(
++                assistantMessageText(message.message) ?? "",
++                message.uuid,
++              );
+               if (isSyntheticUsageLimitMessage(message.message)) {
+                 lastAssistantWasUsageLimit = true;
+                 lastAssistantFailureTitle = assistantMessageText(message.message);
+@@ -10334,6 +10340,8 @@ export class ClaudeAcpAgent {
+       // The entity is keyed by the summary message's uuid, which differs from
+       // the live id (the `compacting` status uuid) — replay is terminal-first
+       // by the RFD, and no client merges a replay into a live entity store.
++      // It names no transcript line (`TRANSCRIPT_UUID_META_KEY`): the
++      // boundary that holds that uuid is not among getSessionMessages' messages.
+       // A subagent's own compaction summary is not the root session's, and a
+       // summary whose framing is unrecognized stays visible as transcript
+       // text rather than vanishing behind a summary-less entity.
+diff --git a/src/context-compaction.ts b/src/context-compaction.ts
+index 69f9c47..4d9d773 100644
+--- a/src/context-compaction.ts
++++ b/src/context-compaction.ts
+@@ -9,6 +9,17 @@ import { compactionToolCall } from "./tool-calls/reporters/compaction.js";
+ type CompactionStatus = "completed" | "failed";
+ type TerminalStatus = CompactionStatus | "cancelled";
+ 
++/**
++ * `_meta` key on a `compaction_update`: the UUID of the transcript line that
++ * records this compaction — the `compact_boundary` line, or for a failed
++ * `/compact` the line with its error output. The entity's `compactionId` is
++ * the UUID of the `compacting` status frame, which Claude Code never writes
++ * to the transcript, so a client that reads the transcript finds the
++ * compaction only by this UUID. A compaction the transcript does not record
++ * (a failed automatic one, a cancelled one) never carries it.
++ */
++export const TRANSCRIPT_UUID_META_KEY = "_claude/transcriptUuid";
++
+ /**
+  * How compaction reaches the client.
+  *
+@@ -23,6 +34,8 @@ export type CompactionPresentation = "tool_call" | "compaction_update";
+ type CompactionState = {
+   /** Doubles as the toolCallId under the legacy presentation. */
+   compactionId: string;
++  /** See `TRANSCRIPT_UUID_META_KEY`. */
++  transcriptUuid?: string;
+   terminalStatus?: TerminalStatus;
+   heartbeatSent: boolean;
+   /** The summary text that went out as chunks. */
+@@ -222,10 +235,12 @@ export class ContextCompactionLifecycle {
+ 
+   /**
+    * Claude also emits a failed manual compaction's error as local-command
+-   * stdout. Consume that one duplicate after the lifecycle carried it,
+-   * without hiding unrelated command output.
++   * output. Consume that one duplicate after the lifecycle carried it,
++   * without hiding unrelated command output. The output's frame UUID is the
++   * transcript line that records the failure (`transcriptUuid`), which the
++   * failed entity then carries.
+    */
+-  consumeDuplicateErrorOutput(content: string): boolean {
++  async consumeDuplicateErrorOutput(content: string, transcriptUuid?: string): Promise<boolean> {
+     if (
+       this.duplicateErrorOutput === undefined ||
+       content.trim() !== this.duplicateErrorOutput.trim()
+@@ -233,6 +248,23 @@ export class ContextCompactionLifecycle {
+       return false;
+     }
+     this.duplicateErrorOutput = undefined;
++    const state = this.activeCompaction;
++    if (
++      transcriptUuid &&
++      state?.terminalStatus === "failed" &&
++      this.presentation === "compaction_update"
++    ) {
++      state.transcriptUuid = transcriptUuid;
++      await this.send({
++        sessionUpdate: "compaction_update",
++        compactionId: state.compactionId,
++        status: "failed",
++        _meta: {
++          ...(this.airClient ? createContextCompactionMeta() : {}),
++          [TRANSCRIPT_UUID_META_KEY]: transcriptUuid,
++        },
++      });
++    }
+     return true;
+   }
+ 
+@@ -313,11 +345,16 @@ export class ContextCompactionLifecycle {
+     return true;
+   }
+ 
++  /**
++   * A terminal signal. `boundaryUuid`: it is the `compact_boundary` frame,
++   * whose UUID is the compaction's transcript line, and which may come after
++   * the `compact_result` status and add facts to the terminal already sent.
++   */
+   async finish(
+     compactionId: string,
+     status: CompactionStatus,
+     metadata: Omit<ContextCompactionMetadata, "version"> = {},
+-    enrichTerminal = false,
++    boundaryUuid?: string,
+   ): Promise<void> {
+     if (this.interrupted) return;
+     // The opening status can be missed (replay, or a terminal-only runtime):
+@@ -327,14 +364,26 @@ export class ContextCompactionLifecycle {
+     const state = this.activeCompaction ?? this.open(compactionId, status);
+     if (firstTerminal) {
+       state.terminalStatus = status;
+-    } else if (!enrichTerminal) {
++    } else if (boundaryUuid === undefined) {
+       return;
+     }
++    if (boundaryUuid !== undefined) state.transcriptUuid = boundaryUuid;
+     if (status === "failed" && metadata.error) {
+       this.duplicateErrorOutput = metadata.error;
+     }
+     const terminalStatus = state.terminalStatus ?? status;
+     const hasMetadata = Object.keys(metadata).length > 0;
++    // `_meta` is a replace-patch: seed it with the first terminal, then
++    // only re-send it with the boundary, so a status-only duplicate can't
++    // wipe the token counts.
++    // The standard `error` field carries the error, so `_meta` does not.
++    // Only AIR gets the compaction facts.
++    const meta = {
++      ...(this.airClient && (firstTerminal || hasMetadata || boundaryUuid !== undefined)
++        ? createContextCompactionMeta(withoutError(metadata))
++        : {}),
++      ...(state.transcriptUuid ? { [TRANSCRIPT_UUID_META_KEY]: state.transcriptUuid } : {}),
++    };
+ 
+     if (this.presentation === "compaction_update") {
+       // A summary that went out as chunks is not sent again in full. The
+@@ -351,14 +400,7 @@ export class ContextCompactionLifecycle {
+         status: terminalStatus,
+         ...(summary !== undefined ? { summary: [{ type: "text", text: summary }] } : {}),
+         ...(terminalStatus === "failed" && metadata.error ? { error: metadata.error } : {}),
+-        // `_meta` is a replace-patch: seed it with the first terminal, then
+-        // only re-send it when the boundary adds facts, so a status-only
+-        // duplicate can't wipe the token counts.
+-        // The standard `error` field carries the error, so `_meta` does not.
+-        // Only AIR gets the compaction facts.
+-        ...(this.airClient && (firstTerminal || hasMetadata)
+-          ? { _meta: createContextCompactionMeta(withoutError(metadata)) }
+-          : {}),
++        ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
+       });
+       return;
+     }
+diff --git a/src/tests/acp-agent.test.ts b/src/tests/acp-agent.test.ts
+index 88c7aef..f43cc66 100644
+--- a/src/tests/acp-agent.test.ts
++++ b/src/tests/acp-agent.test.ts
+@@ -18603,6 +18603,9 @@ describe("assembled assistant text fallback", () => {
+               },
+             },
+           },
++          // The boundary line is the compaction's transcript line; the
++          // `compacting` status uuid is in no transcript.
++          "_claude/transcriptUuid": "compact-boundary",
+         },
+       },
+     ]);
+@@ -18656,10 +18659,56 @@ describe("assembled assistant text fallback", () => {
+           jetbrains: { air: { version: 1, contextCompaction: { version: 1 } } },
+         },
+       },
++      {
++        // The duplicated output is the transcript line that records the failure.
++        sessionUpdate: "compaction_update",
++        compactionId: "compact-start",
++        status: "failed",
++        _meta: {
++          jetbrains: { air: { version: 1, contextCompaction: { version: 1 } } },
++          "_claude/transcriptUuid": "compact-local-output",
++        },
++      },
+     ]);
+     expect(messageChunkTexts(updates)).toEqual(["additional diagnostic"]);
+   });
+ 
++  it("names the transcript line of a failed /compact whose error comes as a synthetic assistant frame", async () => {
++    // Claude Code 2.1.336 writes the error as a `local_command` system line and
++    // streams it as a synthetic assistant frame with that line's uuid.
++    const { agent, updates } = await compactionCapableAgent();
++    injectSession(agent, [
++      compactingStatus(),
++      compactResult("failed", "compact-failed", "Error during compaction: API Error: 500"),
++      {
++        type: "assistant",
++        parent_tool_use_id: null,
++        uuid: "compact-error-line",
++        session_id: "test-session",
++        message: {
++          id: "synthetic-1",
++          type: "message",
++          role: "assistant",
++          model: "<synthetic>",
++          content: [{ type: "text", text: "Error during compaction: API Error: 500" }],
++          stop_reason: "end_turn",
++          stop_sequence: null,
++          usage: { input_tokens: 0, output_tokens: 0 },
++        },
++      },
++      replayedResult(""),
++      idle,
++    ]);
++
++    await agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "/compact" }] });
++
++    expect(
++      compactionUpdates(updates).map((update) => update._meta?.["_claude/transcriptUuid"]),
++    ).toEqual([undefined, undefined, "compact-error-line"]);
++    expect(messageChunkTexts(updates)).toEqual([]);
++  });
++
++
+   it("closes a compaction the turn abandoned as cancelled, before the prompt settles", async () => {
+     const { agent, updates } = await compactionCapableAgent();
+     injectSession(agent, [compactingStatus(), replayedResult(""), idle]);
+diff --git a/src/tests/acp-scenarios/__snapshots__/air/compaction-update.jsonl b/src/tests/acp-scenarios/__snapshots__/air/compaction-update.jsonl
+index 2b27957..230c237 100644
+--- a/src/tests/acp-scenarios/__snapshots__/air/compaction-update.jsonl
++++ b/src/tests/acp-scenarios/__snapshots__/air/compaction-update.jsonl
+@@ -1,7 +1,7 @@
+ {"kind":"sessionUpdate","payload":{"sessionId":"<session>","update":{"availableCommands":[{"description":"Show the MCP servers and their status, or reconnect, enable, or disable a server","input":{"hint":"[reconnect|enable|disable [<server>|all]]"},"name":"mcp"}],"sessionUpdate":"available_commands_update"}}}
+ {"kind":"sessionUpdate","payload":{"sessionId":"<session>","update":{"_meta":{"jetbrains":{"air":{"contextCompaction":{"version":1},"version":1}}},"compactionId":"00000000-0000-4000-8000-000000000001","sessionUpdate":"compaction_update","status":"in_progress"}}}
+ {"kind":"sessionUpdate","payload":{"sessionId":"<session>","update":{"compactionId":"00000000-0000-4000-8000-000000000001","content":{"text":"The summary.","type":"text"},"sessionUpdate":"compaction_summary_chunk"}}}
+-{"kind":"sessionUpdate","payload":{"sessionId":"<session>","update":{"_meta":{"jetbrains":{"air":{"contextCompaction":{"durationMs":7,"postTokens":100,"preTokens":1000,"trigger":"automatic","version":1},"version":1}}},"compactionId":"00000000-0000-4000-8000-000000000001","sessionUpdate":"compaction_update","status":"completed"}}}
++{"kind":"sessionUpdate","payload":{"sessionId":"<session>","update":{"_meta":{"_claude/transcriptUuid":"00000000-0000-4000-8000-000000000002","jetbrains":{"air":{"contextCompaction":{"durationMs":7,"postTokens":100,"preTokens":1000,"trigger":"automatic","version":1},"version":1}}},"compactionId":"00000000-0000-4000-8000-000000000001","sessionUpdate":"compaction_update","status":"completed"}}}
+ {"kind":"sessionUpdate","payload":{"sessionId":"<session>","update":{"sessionUpdate":"usage_update","size":200000,"used":100}}}
+ {"kind":"sessionUpdate","payload":{"sessionId":"<session>","update":{"cost":{"amount":0,"currency":"USD"},"sessionUpdate":"usage_update","size":200000,"used":100}}}
+ {"kind":"promptResponse","payload":{"_meta":{"quota":{"model_usage":[],"token_count":{"cachedInputTokens":0,"cachedWriteTokens":0,"inputTokens":0,"outputTokens":0,"reasoningOutputTokens":0,"totalTokens":0}}},"stopReason":"end_turn","usage":{"cachedReadTokens":0,"cachedWriteTokens":0,"inputTokens":0,"outputTokens":0,"totalTokens":0}}}
+diff --git a/src/tests/acp-scenarios/__snapshots__/v2/compaction-legacy.jsonl b/src/tests/acp-scenarios/__snapshots__/v2/compaction-legacy.jsonl
+index 615ee8f..2946d3d 100644
+--- a/src/tests/acp-scenarios/__snapshots__/v2/compaction-legacy.jsonl
++++ b/src/tests/acp-scenarios/__snapshots__/v2/compaction-legacy.jsonl
+@@ -5,7 +5,7 @@
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"background":[],"sessionUpdate":"state_update","state":"running"}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"compactionId":"00000000-0000-4000-8000-000000000001","sessionUpdate":"compaction_update","status":"in_progress"}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"compactionId":"00000000-0000-4000-8000-000000000001","content":{"text":"The summary.","type":"text"},"sessionUpdate":"compaction_summary_chunk"}}}
+-{"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"compactionId":"00000000-0000-4000-8000-000000000001","sessionUpdate":"compaction_update","status":"completed"}}}
++{"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"_meta":{"_claude/transcriptUuid":"00000000-0000-4000-8000-000000000002"},"compactionId":"00000000-0000-4000-8000-000000000001","sessionUpdate":"compaction_update","status":"completed"}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"sessionUpdate":"usage_update","size":200000,"used":100}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"cost":{"amount":0,"currency":"USD"},"sessionUpdate":"usage_update","size":200000,"used":100}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"_meta":{"quota":{"model_usage":[],"token_count":{"cachedInputTokens":0,"cachedWriteTokens":0,"inputTokens":0,"outputTokens":0,"reasoningOutputTokens":0,"totalTokens":0}}},"background":[],"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","usage":{"cachedReadTokens":0,"cachedWriteTokens":0,"inputTokens":0,"outputTokens":0,"totalTokens":0}}}}
+diff --git a/src/tests/acp-scenarios/__snapshots__/v2/compaction-update.jsonl b/src/tests/acp-scenarios/__snapshots__/v2/compaction-update.jsonl
+index 615ee8f..2946d3d 100644
+--- a/src/tests/acp-scenarios/__snapshots__/v2/compaction-update.jsonl
++++ b/src/tests/acp-scenarios/__snapshots__/v2/compaction-update.jsonl
+@@ -5,7 +5,7 @@
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"background":[],"sessionUpdate":"state_update","state":"running"}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"compactionId":"00000000-0000-4000-8000-000000000001","sessionUpdate":"compaction_update","status":"in_progress"}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"compactionId":"00000000-0000-4000-8000-000000000001","content":{"text":"The summary.","type":"text"},"sessionUpdate":"compaction_summary_chunk"}}}
+-{"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"compactionId":"00000000-0000-4000-8000-000000000001","sessionUpdate":"compaction_update","status":"completed"}}}
++{"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"_meta":{"_claude/transcriptUuid":"00000000-0000-4000-8000-000000000002"},"compactionId":"00000000-0000-4000-8000-000000000001","sessionUpdate":"compaction_update","status":"completed"}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"sessionUpdate":"usage_update","size":200000,"used":100}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"cost":{"amount":0,"currency":"USD"},"sessionUpdate":"usage_update","size":200000,"used":100}}}
+ {"kind":"notification","method":"session/update","payload":{"sessionId":"<session>","update":{"_meta":{"quota":{"model_usage":[],"token_count":{"cachedInputTokens":0,"cachedWriteTokens":0,"inputTokens":0,"outputTokens":0,"reasoningOutputTokens":0,"totalTokens":0}}},"background":[],"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn","usage":{"cachedReadTokens":0,"cachedWriteTokens":0,"inputTokens":0,"outputTokens":0,"totalTokens":0}}}}
+diff --git a/src/tests/acp-scenarios/compare.ts b/src/tests/acp-scenarios/compare.ts
+index dfb192e..b3e63fd 100644
+--- a/src/tests/acp-scenarios/compare.ts
++++ b/src/tests/acp-scenarios/compare.ts
+@@ -14,6 +14,9 @@
+  *   `_meta` key that origin/main sent must still be there.
+  * - A `compaction_update` leaves out a summary whose text is the same as the
+  *   `compaction_summary_chunk` text that went out before it.
++ * - A `compaction_update` names the transcript line that records the
++ *   compaction under `_meta._claude/transcriptUuid`, which origin/main did not
++ *   (see {@link withoutTranscriptUuids}).
+  * - A subagent message or thought is not sent again in full when the chunks
+  *   of the same message that went out before it hold the same text.
+  * - An `available_commands_update` also lists the `mcp` command of the
+@@ -147,6 +150,31 @@ function withoutSandboxNetworkSettlements(traffic: Recorded[]): Recorded[] {
+   });
+ }
+ 
++/**
++ * `traffic` with no `_meta._claude/transcriptUuid` on a `compaction_update`
++ * (`TRANSCRIPT_UUID_META_KEY`), and without a `compaction_update` that carried
++ * only that key after the update that ended its compaction.
++ */
++function withoutTranscriptUuids(traffic: Recorded[]): Recorded[] {
++  const ended = new Map<unknown, string>();
++  return traffic.flatMap((record) => {
++    const update = updateOf(record);
++    if (update?.sessionUpdate !== "compaction_update") return [record];
++    const meta = (update._meta ?? {}) as Json;
++    if (!("_claude/transcriptUuid" in meta)) {
++      ended.set(update.compactionId, canonical(update));
++      return [record];
++    }
++    const rest = without(meta, "_claude/transcriptUuid");
++    const stripped =
++      Object.keys(rest).length > 0 ? { ...update, _meta: rest } : without(update, "_meta");
++    if (ended.get(update.compactionId) === canonical(stripped)) return [];
++    ended.set(update.compactionId, canonical(stripped));
++    const payload = record.payload as Json;
++    return [{ ...record, payload: { ...payload, update: stripped } } as Recorded];
++  });
++}
++
+ /** A copy of `value` without `key`. */
+ function without(value: Json, key: string): Json {
+   const copy = { ...value };
+@@ -253,8 +281,10 @@ export function compareWithBaseline(baseline: Recorded[], traffic: Recorded[]):
+       const update = updateOf(record);
+       return !(update?.sessionUpdate === "session_info_update" && Object.keys(update).length === 1);
+     });
+-  const current = withoutSandboxNetworkSettlements(
+-    traffic.map((record) => withoutSessionCapability(record, "systemPrompt")),
++  const current = withoutTranscriptUuids(
++    withoutSandboxNetworkSettlements(
++      traffic.map((record) => withoutSessionCapability(record, "systemPrompt")),
++    ),
+   );
+   const violations: string[] = [];
+   const state = new Map<string, Map<string, string>>();
+diff --git a/src/tests/context-compaction.test.ts b/src/tests/context-compaction.test.ts
+index fe5ef95..765bc37 100644
+--- a/src/tests/context-compaction.test.ts
++++ b/src/tests/context-compaction.test.ts
+@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
+ import type { SessionNotification } from "@agentclientprotocol/sdk/unstable";
+ import {
+   ContextCompactionLifecycle,
++  TRANSCRIPT_UUID_META_KEY,
+   clientSupportsCompactionUpdates,
+   compactionSummaryText,
+   contextCompactionMetadataFromBoundary,
+@@ -79,6 +80,100 @@ describe("ContextCompactionLifecycle for a client that is not AIR", () => {
+   });
+ });
+ 
++describe("ContextCompactionLifecycle transcript uuid", () => {
++  // The order Claude Code 2.1.336 streams a compaction in: the `compacting`
++  // status, the `compact_result` status, then the boundary. Only the boundary's
++  // uuid is in the transcript.
++  it("names the boundary line on the update the boundary sends, for any client", async () => {
++    const { sent, compaction } = lifecycle("compaction_update", undefined, false);
++    await compaction.start("status-compacting");
++    await compaction.finish("status-success", "completed");
++    await compaction.finish("boundary-line", "completed", { trigger: "manual" }, "boundary-line");
++
++    expect(sent).toEqual([
++      {
++        sessionUpdate: "compaction_update",
++        compactionId: "status-compacting",
++        status: "in_progress",
++      },
++      {
++        sessionUpdate: "compaction_update",
++        compactionId: "status-compacting",
++        status: "completed",
++      },
++      {
++        sessionUpdate: "compaction_update",
++        compactionId: "status-compacting",
++        status: "completed",
++        _meta: { [TRANSCRIPT_UUID_META_KEY]: "boundary-line" },
++      },
++    ]);
++  });
++
++  it("gives each compaction of one turn its own boundary, and none to one that failed", async () => {
++    const { sent, compaction } = lifecycle("compaction_update", undefined, false);
++    await compaction.start("a");
++    await compaction.finish("a-status", "failed");
++    await compaction.start("b");
++    await compaction.finish("b-status", "completed");
++    await compaction.finish("b-boundary", "completed", {}, "b-boundary");
++    await compaction.start("c");
++    await compaction.finish("c-boundary", "completed", {}, "c-boundary");
++
++    expect(
++      sent.map((update) => [
++        "compactionId" in update ? update.compactionId : undefined,
++        "status" in update ? update.status : undefined,
++        update._meta?.[TRANSCRIPT_UUID_META_KEY],
++      ]),
++    ).toEqual([
++      ["a", "in_progress", undefined],
++      ["a", "failed", undefined],
++      ["b", "in_progress", undefined],
++      ["b", "completed", undefined],
++      ["b", "completed", "b-boundary"],
++      ["c", "in_progress", undefined],
++      ["c", "completed", "c-boundary"],
++    ]);
++  });
++
++  it("names the error output's line on a failed /compact and consumes only that output", async () => {
++    const { sent, compaction } = lifecycle("compaction_update");
++    await compaction.start("status-compacting");
++    await compaction.finish("status-failed", "failed", { error: "summary rejected" });
++
++    expect(await compaction.consumeDuplicateErrorOutput("other output", "other-line")).toBe(false);
++    expect(await compaction.consumeDuplicateErrorOutput("summary rejected\n", "error-line")).toBe(
++      true,
++    );
++    expect(await compaction.consumeDuplicateErrorOutput("summary rejected", "again")).toBe(false);
++
++    expect(sent.slice(2)).toEqual([
++      {
++        sessionUpdate: "compaction_update",
++        compactionId: "status-compacting",
++        status: "failed",
++        _meta: {
++          jetbrains: { air: { version: 1, contextCompaction: { version: 1 } } },
++          [TRANSCRIPT_UUID_META_KEY]: "error-line",
++        },
++      },
++    ]);
++  });
++
++  it("names no line on a compaction the turn abandoned", async () => {
++    const { sent, compaction } = lifecycle("compaction_update", undefined, false);
++    await compaction.start("status-compacting");
++    await compaction.reset();
++
++    expect(sent.at(-1)).toEqual({
++      sessionUpdate: "compaction_update",
++      compactionId: "status-compacting",
++      status: "cancelled",
++    });
++  });
++});
++
+ describe("clientSupportsCompactionUpdates", () => {
+   it("requires the v1 session.compaction object", () => {
+     expect(clientSupportsCompactionUpdates({ session: { compaction: {} } })).toBe(true);
+@@ -194,7 +289,7 @@ describe("ContextCompactionLifecycle (compaction_update)", () => {
+       "cmp-boundary",
+       "completed",
+       { trigger: "manual", preTokens: 100, postTokens: 10, durationMs: 5 },
+-      true,
++      "cmp-boundary",
+     );
+     // A duplicated terminal status neither re-sends nor clears the metadata.
+     await compaction.finish("cmp-status-dup", "completed");
+@@ -230,6 +325,7 @@ describe("ContextCompactionLifecycle (compaction_update)", () => {
+               },
+             },
+           },
++          [TRANSCRIPT_UUID_META_KEY]: "cmp-boundary",
+         },
+       },
+     ]);
+@@ -243,7 +339,7 @@ describe("ContextCompactionLifecycle (compaction_update)", () => {
+     expect(sent).toEqual([]);
+     await compaction.start("cmp-1");
+     await compaction.finish("cmp-1", "completed");
+-    await compaction.finish("cmp-b", "completed", { trigger: "automatic", preTokens: 1 }, true);
++    await compaction.finish("cmp-b", "completed", { trigger: "automatic", preTokens: 1 }, "cmp-b");
+ 
+     expect(sent.map((u) => ("summary" in u ? u.summary : undefined))).toEqual([
+       undefined,
+@@ -329,14 +425,17 @@ describe("ContextCompactionLifecycle (compaction_update)", () => {
+   it("seeds _meta on a boundary-first terminal even without metadata", async () => {
+     const { sent, compaction } = lifecycle("compaction_update");
+ 
+-    await compaction.finish("cmp-boundary", "completed", {}, true);
++    await compaction.finish("cmp-boundary", "completed", {}, "cmp-boundary");
+ 
+     expect(sent).toEqual([
+       {
+         sessionUpdate: "compaction_update",
+         compactionId: "cmp-boundary",
+         status: "completed",
+-        _meta: { jetbrains: { air: { version: 1, contextCompaction: { version: 1 } } } },
++        _meta: {
++          jetbrains: { air: { version: 1, contextCompaction: { version: 1 } } },
++          [TRANSCRIPT_UUID_META_KEY]: "cmp-boundary",
++        },
+       },
+     ]);
+   });
+@@ -356,8 +455,8 @@ describe("ContextCompactionLifecycle (compaction_update)", () => {
+       // The standard error field carries the error once.
+       _meta: { jetbrains: { air: { version: 1, contextCompaction: { version: 1 } } } },
+     });
+-    expect(compaction.consumeDuplicateErrorOutput("summary rejected\n")).toBe(true);
+-    expect(compaction.consumeDuplicateErrorOutput("summary rejected")).toBe(false);
++    expect(await compaction.consumeDuplicateErrorOutput("summary rejected\n")).toBe(true);
++    expect(await compaction.consumeDuplicateErrorOutput("summary rejected")).toBe(false);
+     // A summary never patches a failed entity.
+     compaction.recordSummary("<summary>Still never.</summary>");
+     expect(sent).toHaveLength(2);
+@@ -438,7 +537,7 @@ describe("ContextCompactionLifecycle (compaction_update)", () => {
+     await compaction.start("unseen-late-opening");
+     await compaction.heartbeat("late-stream", "late chunk");
+     await compaction.finish("late-status", "completed");
+-    await compaction.finish("late-boundary", "completed", { preTokens: 100 }, true);
++    await compaction.finish("late-boundary", "completed", { preTokens: 100 }, "late-boundary");
+     expect(compaction.recordSummary("<summary>Late hook.</summary>")).toBe(false);
+     expect(sent).toHaveLength(2);
+     expect(sent[1]).toEqual({
+@@ -602,7 +701,7 @@ describe("ContextCompactionLifecycle (tool_call)", () => {
+       "compact-boundary",
+       "completed",
+       { trigger: "manual", preTokens: 3 },
+-      true,
++      "compact-boundary",
+     );
+ 
+     expect(sent).toEqual([
+-- 
+2.43.0
+
