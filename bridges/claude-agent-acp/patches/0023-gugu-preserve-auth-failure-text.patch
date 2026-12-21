@@ -1,0 +1,159 @@
+From e9db6ed7aa8fe6f8fd1e9688b33c509e3bc6e0d4 Mon Sep 17 00:00:00 2001
+From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 01:51:37 +0000
+Subject: [PATCH] gugu: retain the provider explanation on an auth rejection
+
+Why: Gugu displays the failing provider's words. The bridge already has
+the title from the assistant frame or the terminal result, but drops it
+when building the auth rejection. Include it on the same ACP error so
+the client keeps the login action and receives one explanation.
+Upstream: no corresponding upstream change in the pinned release.
+Drop: when upstream keeps the provider text on the auth rejection
+without sending an additional assistant message.
+---
+ src/acp-agent.ts            | 10 ++++-----
+ src/tests/acp-agent.test.ts | 43 ++++++++++++++++++++++++++++++++-----
+ src/tests/acp-v2.test.ts    | 10 ++++-----
+ 3 files changed, 48 insertions(+), 15 deletions(-)
+
+diff --git a/src/acp-agent.ts b/src/acp-agent.ts
+index 5d58f66..1e921ec 100644
+--- a/src/acp-agent.ts
++++ b/src/acp-agent.ts
+@@ -2406,8 +2406,8 @@ export function isLoginRequiredText(text: string): boolean {
+  * when a turn fails authentication (e.g. "Not logged in · Please run /login",
+  * "Session expired. Please run /login to sign in again."). The `/login`
+  * instruction is Claude Code TUI-specific and meaningless to ACP clients
+- * (issue #863). The live prompt loop suppresses the text and fails the turn
+- * with `authRequired` so the client can run its own auth flow; replay must
++ * (issue #863). The live prompt loop carries the text only on the
++ * `authRequired` rejection so the client can run its own auth flow. Replay must
+  * skip it too — both for parity with what the client saw live and because the
+  * message stays in the transcript forever, so it would resurface on every
+  * session/load even after the user has logged back in.
+@@ -6000,10 +6000,10 @@ export class ClaudeAcpAgent {
+         await compaction.interrupt();
+       }
+       if (kind === "auth_required") {
+-        // The auth error starts the client's login flow. Do not send an access
+-        // failure as a second notification or render login text in the chat.
++        // The ACP code starts the client's login flow. Carry the provider's
++        // explanation on that rejection alone, including for AIR clients.
+         if (session.activeTurn && !session.activeTurn.settled)
+-          failActive(RequestError.authRequired());
++          failActive(RequestError.authRequired(undefined, title));
+         this.markSessionForSignOutRespawn(params.sessionId, session);
+         return;
+       }
+diff --git a/src/tests/acp-agent.test.ts b/src/tests/acp-agent.test.ts
+index 6eb9e8e..88c7aef 100644
+--- a/src/tests/acp-agent.test.ts
++++ b/src/tests/acp-agent.test.ts
+@@ -12397,7 +12397,7 @@ describe("stop reason propagation", () => {
+     );
+     await initializeClient(agent, airSessionFailureCapabilities);
+     injectSession(agent, [
+-      createAssistantError("authentication_failed", "Claude request failed."),
++      createAssistantError("authentication_failed", "API Error: 401 · Sign-in expired"),
+       createResultMessage({
+         subtype: "success",
+         stop_reason: "end_turn",
+@@ -12409,7 +12409,10 @@ describe("stop reason propagation", () => {
+     // The JSON-RPC rejection starts the client's sign-in flow.
+     await expect(
+       agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
+-    ).rejects.toMatchObject({ code: -32000 });
++    ).rejects.toMatchObject({
++      code: -32000,
++      message: RequestError.authRequired(undefined, "API Error: 401 · Sign-in expired").message,
++    });
+     await agent.sessions["test-session"]?.consumer;
+     const failures = sessionFailuresFromUpdates(updates);
+     expect(failures).toEqual([]);
+@@ -12509,8 +12512,8 @@ describe("stop reason propagation", () => {
+     );
+     await initializeClient(agent, airSessionFailureCapabilities);
+     // The CLI reports one signed-out turn twice: the synthetic login assistant
+-    // message rejects the turn, then the result repeats the same text. One
+-    // The ACP auth error covers both. The CLI's TUI advice stays local.
++    // message rejects the turn, then the result repeats the same text.
++    // The rejection alone carries that text.
+     const syntheticLogin = createAssistantError("authentication_failed");
+     syntheticLogin.message.model = "<synthetic>";
+     syntheticLogin.message.content = [
+@@ -12567,11 +12570,41 @@ describe("stop reason propagation", () => {
+ 
+     await expect(
+       agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
+-    ).rejects.toMatchObject({ code: RequestError.authRequired().code });
++    ).rejects.toMatchObject({
++      code: RequestError.authRequired().code,
++      message: RequestError.authRequired(undefined, text).message,
++    });
+     await agent.sessions["test-session"]?.consumer;
+     expect(JSON.stringify(updates)).not.toContain("/login");
+   });
+ 
++  it("carries a result-only 403 on the auth rejection without sending a chat message", async () => {
++    const updates: SessionNotification[] = [];
++    const agent = new ClaudeAcpAgent(
++      {
++        sessionUpdate: async (update: SessionNotification) => {
++          updates.push(update);
++        },
++      } as unknown as AcpClient,
++      { log: () => {}, error: () => {} },
++    );
++    await initializeClient(agent, {});
++    const result = "API Error: 403 · Organization access denied. Please run /login";
++    injectSession(agent, [
++      createResultMessage({ subtype: "success", stop_reason: "end_turn", is_error: true, result }),
++    ]);
++
++    await expect(
++      agent.prompt({ sessionId: "test-session", prompt: [{ type: "text", text: "test" }] }),
++    ).rejects.toMatchObject({
++      code: -32000,
++      message: RequestError.authRequired(undefined, result).message,
++    });
++    await agent.sessions["test-session"]?.consumer;
++    expect(JSON.stringify(updates)).not.toContain(result);
++    expect(sessionFailuresFromUpdates(updates)).toEqual([]);
++  });
++
+   it("does not treat a successful answer mentioning /login as auth_required", async () => {
+     const updates: SessionNotification[] = [];
+     const agent = new ClaudeAcpAgent(
+diff --git a/src/tests/acp-v2.test.ts b/src/tests/acp-v2.test.ts
+index 28af6b8..fd672a5 100644
+--- a/src/tests/acp-v2.test.ts
++++ b/src/tests/acp-v2.test.ts
+@@ -2580,9 +2580,10 @@ describe("ACP v2 prompts", () => {
+     });
+   });
+ 
+-  it("keeps the auth_required code of a turn that fails for a missing login", async () => {
++  it("keeps the sign-in code and the CLI explanation on the failed turn", async () => {
++    const explanation = "Not logged in · Please run /login";
+     scriptTurns(async function* (options) {
+-      yield result(options, { is_error: true, result: "Not logged in · Please run /login" });
++      yield result(options, { is_error: true, result: explanation });
+     });
+     const client = v2Client();
+     await client.app.connectWith(connectRouter(), async (agent) => {
+@@ -2593,13 +2594,12 @@ describe("ACP v2 prompts", () => {
+       await client.authUpdate(1);
+     });
+ 
+-    // The code starts the client's sign-in, which owns the login UI, so the
+-    // message does not say to run /login.
++    // Sign-in is still driven by the code. The terminal update keeps the CLI's words.
+     expect(client.updates("state_update").at(-1)).toMatchObject({
+       stopReason: "error",
+       error: {
+         code: v1.RequestError.authRequired().code,
+-        message: "Authentication required",
++        message: v1.RequestError.authRequired(undefined, explanation).message,
+       },
+     });
+   });
