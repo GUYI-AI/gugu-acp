@@ -1,0 +1,400 @@
+From d25c98d77139fef13d7ac7b5095ff60b1475d351 Mon Sep 17 00:00:00 2001
+From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:09:59 -0800
+Subject: [PATCH] gugu: a background task ends after the turn that answers it
+ has started
+
+Why: when a background command or subagent ends on a session with no
+foreground work, Claude Code writes task_updated, task_notification and
+background_tasks_changed first, and only then session_state_changed
+running (about 3 ms later, or init when the state was already running).
+The bridge passed each on as it came and started the answering cycle at
+init, so a v2 client saw the task end and the session idle with nothing
+left, and only after that a running session. Gugu counts the running
+tasks before it restarts for an update (GUYI-AI/gugu#6351) and read one
+task too few in that window (7-15 ms in the packaged app, longer with
+UserPromptSubmit hooks, since init follows them). The bridge now holds
+the settle until the message that starts the turn, or 250 ms when no
+turn starts, and takes `running` after a task notification as that start.
+
+Upstream: none yet.
+
+Drop when: upstream starts the autonomous turn before it reports the end
+of the task that the turn answers.
+---
+ src/acp-agent.ts         |  99 +++++++++++++++++++++++++++---------
+ src/held-task-settles.ts |  83 ++++++++++++++++++++++++++++++
+ src/tests/acp-v2.test.ts | 107 +++++++++++++++++++++++++++++++++++++--
+ 3 files changed, 262 insertions(+), 27 deletions(-)
+ create mode 100644 src/held-task-settles.ts
+
+diff --git a/src/acp-agent.ts b/src/acp-agent.ts
+index 16304e3..31d0f5c 100644
+--- a/src/acp-agent.ts
++++ b/src/acp-agent.ts
+@@ -315,6 +315,7 @@ import {
+   unregisterHookCallback,
+ } from "./tools.js";
+ import { previewPatchContent } from "./diff.js";
++import { HeldTaskSettles } from "./held-task-settles.js";
+ import {
+   backgroundedBashToolCall,
+   withRunningTerminal,
+@@ -6082,6 +6083,8 @@ export class ClaudeAcpAgent {
+     let pendingNext: Promise<{ kind: "message"; result: IteratorResult<SDKMessage, void> }> | null =
+       null;
+ 
++    const taskSettles = new HeldTaskSettles();
++
+     try {
+       while (true) {
+         // A backlog of buffered SDK messages drains without a macrotask
+@@ -6095,24 +6098,71 @@ export class ClaudeAcpAgent {
+         // The last message may have changed the background work, and its
+         // updates are sent, so the list follows them.
+         this.backgroundWork.sync(params.sessionId, session, this.foregroundState(params.sessionId));
+-        pendingNext ??= session.query
+-          .next()
+-          .then((result) => ({ kind: "message" as const, result }));
+-        const nextMessage = pendingNext;
+-        // Fresh abort listener per iteration, removed when next() wins, so a
+-        // long-lived session doesn't accumulate listeners on one signal. An
+-        // abort that fired while the consumer was busy elsewhere, such as
+-        // sending an update, still wakes it: a listener added to an aborted
+-        // signal never fires. The consumer re-arms after each abort it
+-        // handles, so an aborted signal here is always an unhandled abort.
+-        let onAbort!: () => void;
+-        const abortRace = new Promise<"abort">((resolve) => {
+-          onAbort = () => resolve("abort");
+-          if (cancelController.signal.aborted) onAbort();
+-          else cancelController.signal.addEventListener("abort", onAbort, { once: true });
+-        });
+-        const raced = await Promise.race([nextMessage, abortRace]);
+-        cancelController.signal.removeEventListener("abort", onAbort);
++        let raced: { kind: "message"; result: IteratorResult<SDKMessage, void> } | "abort";
++        const released = taskSettles.next();
++        if (released) {
++          raced = { kind: "message", result: { done: false, value: released } };
++        } else {
++          pendingNext ??= session.query
++            .next()
++            .then((result) => ({ kind: "message" as const, result }));
++          const nextMessage = pendingNext;
++          // Fresh abort listener per iteration, removed when next() wins, so a
++          // long-lived session doesn't accumulate listeners on one signal. An
++          // abort that fired while the consumer was busy elsewhere, such as
++          // sending an update, still wakes it: a listener added to an aborted
++          // signal never fires. The consumer re-arms after each abort it
++          // handles, so an aborted signal here is always an unhandled abort.
++          let onAbort!: () => void;
++          const abortRace = new Promise<"abort">((resolve) => {
++            onAbort = () => resolve("abort");
++            if (cancelController.signal.aborted) onAbort();
++            else cancelController.signal.addEventListener("abort", onAbort, { once: true });
++          });
++          const hold = taskSettles.expiry();
++          const first = await Promise.race(
++            hold ? [nextMessage, abortRace, hold.expired] : [nextMessage, abortRace],
++          );
++          hold?.clear();
++          cancelController.signal.removeEventListener("abort", onAbort);
++          // next() stays in flight: its message is taken on a later pass.
++          if (first === "expired") {
++            taskSettles.release();
++            continue;
++          }
++          raced = first;
++          if (raced === "abort") {
++            taskSettles.release();
++          } else if (raced.result.done) {
++            // Handle what is held before the end of the stream.
++            taskSettles.release();
++            const late = taskSettles.next();
++            if (late) raced = { kind: "message", result: { done: false, value: late } };
++            else pendingNext = null;
++          } else {
++            pendingNext = null;
++            const taken = raced.result.value;
++            if (
++              this.v2 &&
++              taken &&
++              taskSettles.take(
++                taken,
++                !this.foregroundWork.has(params.sessionId) && !session.cancelled,
++              )
++            ) {
++              // The turn that answers the task starts before the held
++              // notification is handled, so it has to be known now.
++              if (
++                !session.cancelled &&
++                taken.type === "system" &&
++                taken.subtype === "task_notification"
++              ) {
++                session.autonomousTaskNotified = true;
++              }
++              continue;
++            }
++          }
++        }
+ 
+         if (raced === "abort") {
+           // cancel()/teardown woke us: settle the active turn "cancelled" per
+@@ -6171,7 +6221,7 @@ export class ClaudeAcpAgent {
+           // and stop; otherwise re-arm and keep consuming — `pendingNext`
+           // stays in flight so its eventual message is processed, not dropped.
+           if (!this.sessions[params.sessionId]) {
+-            void nextMessage.catch(() => {});
++            void pendingNext?.catch(() => {});
+             return;
+           }
+           cancelController = new AbortController();
+@@ -6179,9 +6229,6 @@ export class ClaudeAcpAgent {
+           continue;
+         }
+ 
+-        // A message arrived: this next() is consumed; arm a fresh one next pass.
+-        pendingNext = null;
+-
+         const { value: message, done } = raced.result as IteratorResult<SDKMessage, void>;
+ 
+         if (done || !message) {
+@@ -10662,8 +10709,12 @@ export class ClaudeAcpAgent {
+    *  whose work ended at its result, so its follow-up is a cycle. Output of
+    *  the work a cancel stopped starts nothing (see Session.cancelled). */
+   private startAutonomousCycle(sessionId: string, session: Session, message: SDKMessage): void {
+-    const autonomousRequest = session.autonomousTaskNotified && message.type === "system" &&
+-      (message.subtype === "init" || (message.subtype === "status" && message.status === "requesting"));
++    const autonomousRequest =
++      session.autonomousTaskNotified &&
++      message.type === "system" &&
++      (message.subtype === "init" ||
++        (message.subtype === "status" && message.status === "requesting") ||
++        (message.subtype === "session_state_changed" && message.state === "running"));
+     if (autonomousRequest) session.autonomousTaskNotified = false;
+     if (this.foregroundWork.has(sessionId) || session.cancelled) return;
+     const output = (message.type === "assistant" || message.type === "stream_event") &&
+diff --git a/src/held-task-settles.ts b/src/held-task-settles.ts
+new file mode 100644
+index 0000000..9068e3f
+--- /dev/null
++++ b/src/held-task-settles.ts
+@@ -0,0 +1,83 @@
++import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
++
++/** How long a settled task waits for Claude Code to start the turn that answers it. */
++const TASK_SETTLE_HOLD_MS = 250;
++
++/**
++ * Keeps back the settle of a background task that ends while no foreground work
++ * runs, until Claude Code says what follows.
++ *
++ * Claude Code writes `task_updated`, `task_notification` and
++ * `background_tasks_changed` before `session_state_changed: running` or `init`
++ * of the turn that answers the task. Passed on as they come, they tell the
++ * client that the session has no work left, a moment before it is told that
++ * the session runs again. A client that asks in that moment, to restart the
++ * app for example, takes a busy session for an idle one.
++ *
++ * The held messages keep their order among themselves. Every other message
++ * passes, so the message that starts the turn is handled before them.
++ */
++export class HeldTaskSettles {
++  private held: SDKMessage[] = [];
++  private due: SDKMessage[] = [];
++  private deadline = 0;
++
++  /** The next released message, to handle before the stream's next one. */
++  next(): SDKMessage | undefined {
++    return this.due.shift();
++  }
++
++  /** Takes `message` from the stream: true if it is held for later. `idle`
++   *  says that no foreground work runs, so a settled task may start to hold. */
++  take(message: SDKMessage, idle: boolean): boolean {
++    const kind = message.type === "system" ? message.subtype : undefined;
++    const settles =
++      (message.type === "system" &&
++        message.subtype === "task_updated" &&
++        (message.patch.status === "completed" || message.patch.status === "failed")) ||
++      (message.type === "system" &&
++        message.subtype === "task_notification" &&
++        (message.status === "completed" || message.status === "failed"));
++    // Once one settle is held, later task messages wait behind it: a newer
++    // level or start must not be applied before an older one.
++    const follows =
++      this.held.length > 0 &&
++      (kind?.startsWith("task_") === true || kind === "background_tasks_changed");
++    if (follows || (settles && idle)) {
++      if (this.held.length === 0) this.deadline = Date.now() + TASK_SETTLE_HOLD_MS;
++      this.held.push(message);
++      return true;
++    }
++    // Not `idle`: it can lag behind an earlier result and still come before
++    // the `running` of the turn that answers the task.
++    const startsWork =
++      (message.type === "system" &&
++        message.subtype === "session_state_changed" &&
++        message.state === "running") ||
++      kind === "init" ||
++      (message.type === "system" &&
++        message.subtype === "status" &&
++        message.status === "requesting") ||
++      ((message.type === "assistant" || message.type === "stream_event") &&
++        message.parent_tool_use_id === null);
++    if (startsWork) this.release();
++    return false;
++  }
++
++  release(): void {
++    this.due.push(...this.held);
++    this.held = [];
++  }
++
++  /** Releases the held messages when their wait ends. Claude Code may start no
++   *  turn at all, and then nothing else would release them. Undefined while
++   *  nothing is held. */
++  expiry(): { expired: Promise<"expired">; clear: () => void } | undefined {
++    if (this.held.length === 0) return undefined;
++    let timer: ReturnType<typeof setTimeout>;
++    const expired = new Promise<"expired">((resolve) => {
++      timer = setTimeout(() => resolve("expired"), Math.max(0, this.deadline - Date.now()));
++    });
++    return { expired, clear: () => clearTimeout(timer) };
++  }
++}
+diff --git a/src/tests/acp-v2.test.ts b/src/tests/acp-v2.test.ts
+index fd672a5..85a5045 100644
+--- a/src/tests/acp-v2.test.ts
++++ b/src/tests/acp-v2.test.ts
+@@ -2931,6 +2931,100 @@ describe("ACP v2 model cycles that Claude Code starts on its own", () => {
+     ]);
+   });
+ 
++  // CLI 2.1.358 stdio trace when a background command ends on an idle session:
++  // task_updated -> task_notification -> background_tasks_changed ->
++  // session_state_changed running -> init.
++  const commandEnd = (options: Options) => [
++    {
++      type: "system",
++      subtype: "task_updated",
++      task_id: "bash_1",
++      patch: { status: "completed", end_time: 1 },
++      uuid: randomUUID(),
++      session_id: options.sessionId,
++    },
++    { ...completedTask(options), task_id: "bash_1" },
++    {
++      type: "system",
++      subtype: "background_tasks_changed",
++      tasks: [],
++      uuid: randomUUID(),
++      session_id: options.sessionId,
++    },
++  ];
++  const commandStart = (options: Options) => ({
++    type: "system",
++    subtype: "task_started",
++    task_id: "bash_1",
++    task_type: "local_bash",
++    description: "sleep 100",
++    tool_use_id: "toolu_background",
++    is_backgrounded: true,
++    uuid: randomUUID(),
++    session_id: options.sessionId,
++  });
++  /** The work states and the ends of async tasks, in the order the client got them. */
++  const workTrace = (updates: v2.UpdateSessionNotification[]) =>
++    updates.flatMap(({ update }) => {
++      const { sessionUpdate, state } = update as { sessionUpdate: string; state?: string };
++      if (sessionUpdate === "state_update") return [state];
++      return sessionUpdate === "_async_task_state_update" ? [`task ${state}`] : [];
++    });
++  const asyncTasksClient = { _meta: { asyncTasks: {} } };
++
++  it("says that the session runs again before it says that the background command ended", async () => {
++    const runningAllowed = Promise.withResolvers<void>();
++    const settleConsumed = Promise.withResolvers<void>();
++    scriptTurns(async function* (options) {
++      yield commandStart(options);
++      yield result(options);
++      yield idleState(options);
++      yield* commandEnd(options);
++      settleConsumed.resolve();
++      await runningAllowed.promise;
++      yield { ...idleState(options), state: "running" };
++      yield requestBoundary(options, "init");
++      yield assistantText(options, "The task finished.", "msg_followup");
++      yield followupResult(options);
++      yield idleState(options);
++    });
++    const client = await promptAndWait(
++      2,
++      async (_agent, _sessionId, client) => {
++        await settleConsumed.promise;
++        expect(workTrace(client.sessionUpdates)).toEqual(["running", "idle"]);
++        runningAllowed.resolve();
++      },
++      asyncTasksClient,
++    );
++    expect(workTrace(client.sessionUpdates)).toEqual([
++      "running",
++      "idle",
++      "running",
++      "task completed",
++      "idle",
++    ]);
++  });
++
++  it("reports the end of a background command that no turn answers", async () => {
++    scriptTurns(async function* (options) {
++      yield commandStart(options);
++      yield result(options);
++      yield idleState(options);
++      yield* commandEnd(options);
++    });
++    const client = await promptAndWait(
++      1,
++      async (_agent, _sessionId, client) => {
++        await vi.waitFor(() =>
++          expect(client.updates("_async_task_state_update")).toHaveLength(1),
++        );
++      },
++      asyncTasksClient,
++    );
++    expect(workTrace(client.sessionUpdates)).toEqual(["running", "idle", "task completed"]);
++  });
++
+   it("starts at the CLI request boundary before a queued human prompt without lifecycle frames", async () => {
+     const inputConsumed = Promise.withResolvers<void>();
+     const outputAllowed = Promise.withResolvers<void>();
+@@ -5883,8 +5977,10 @@ describe("ACP v2 terminal of a command in the background", () => {
+         "cancel",
+         "running [toolu_bg]",
+         "idle end_turn [toolu_bg]",
++        // The turn that answers the command runs before the command ends, so
++        // the session is never idle with an empty list in between.
++        "running [toolu_bg]",
+         "exit, no cancel",
+-        "idle []",
+         "running []",
+         "idle end_turn []",
+       ]);
+@@ -6140,8 +6236,13 @@ describe("ACP v2 terminal of a command in the background", () => {
+           });
+           yield level(options, []);
+         });
+-        const client = await promptUntil("idle end_turn [toolu_mon]");
+-        await vi.waitFor(() => expect(toolCallTrace(client)).toContain("idle []"));
++        // No turn answers the task here, so its end waits out the hold.
++        const client = await promptUntil(
++          "idle end_turn [toolu_mon]",
++          async (_agent, _sessionId, client) => {
++            await vi.waitFor(() => expect(toolCallTrace(client)).toContain("idle []"));
++          },
++        );
+ 
+         // The task is part of the call until the call returns, so nothing is
+         // listed before. The call can be cancelled before a list names it, and
+-- 
+2.43.0
+
