@@ -6,14 +6,15 @@
 // 1. Upstream has a newer vX.Y.Z tag?
 //      bump bridge.json (our minor version) -> build.mjs (patches + upstream tests)
 //      -> ABC against the CLI's latest version -> publish -> compat add-release -> commit + push.
+//    When that release cannot be built or fails ABC, step 2 still runs, and the pass still exits failed.
 // 2. Otherwise: is the CLI's latest version already verified for our newest release?
 //      no -> ABC with that CLI against the published newest release
 //      -> pass: compat record-verified -> commit + push.
 // After a commit, compat.json is republished as @gugu-acp/compat (what Gugu reads at runtime).
-// Anything that fails stops the pass and is reported (an issue in CI, stderr locally); nothing is
+// Anything that fails is reported (an issue in CI, stderr locally) and fails the pass; nothing is
 // published or recorded unless every check before it passed. --dry-run skips publish/commit/push.
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,7 +31,11 @@ const node = (script, args, opts = {}) => spawnSync(process.execPath, [join(ROOT
 const lastLine = (s) => s.trim().split('\n').at(-1)
 const sh = (line, opts = {}) => execFileSync(line, { cwd: ROOT, shell: true, encoding: 'utf8', ...opts })
 const fence = (text) => '```\n' + text + '\n```'
-const bridgeFile = () => JSON.parse(readFileSync(join(ROOT, 'bridges', bridgeName, 'bridge.json'), 'utf8'))
+const BRIDGE_JSON = join(ROOT, 'bridges', bridgeName, 'bridge.json')
+const bridgeFile = () => JSON.parse(readFileSync(BRIDGE_JSON, 'utf8'))
+
+// What a failed pass still has to run before it exits.
+let afterFailure = null
 
 function report(title, body) {
   console.error(`FAIL: ${title}\n${body}`)
@@ -40,6 +45,9 @@ function report(title, body) {
     if (open) sh(`gh issue comment ${open} --body-file -`, { input: text })
     else sh(`gh issue create --title "${title.replace(/"/g, '')}" --body-file -`, { input: text })
   }
+  const rest = afterFailure
+  afterFailure = null
+  rest?.()
   process.exit(1)
 }
 
@@ -140,14 +148,39 @@ function publishOrReport(tarball, version) {
   }
 }
 
+// Is the CLI's latest version verified for our newest release? Verify and record it if not.
+function verifyNewCli() {
+  const newest = JSON.parse(lastLine(node('compat.mjs', ['newest', bridgeName]).stdout))
+  if (newest.verified.some((v) => v.cli === latestCli())) {
+    console.log(`up to date: ${bridgeName}@${newest.version} already verified with ${latestCli()}`)
+    return
+  }
+  const r = abc(installBridge(`${bridgeFile().package}@${newest.version}`), installCli(latestCli()))
+  if (!r.ok) report(`${bridgeName}@${newest.version} fails ABC with ${bridgeFile().cli.name} ${latestCli()}`, fence(r.verdict))
+  node('compat.mjs', ['record-verified', bridgeName, newest.version, latestCli(), 'abc (CI)'])
+  commitAndPush(`${bridgeName}@${newest.version}: verified with ${bridgeFile().cli.name} ${latestCli()}`)
+  publishCompat()
+}
+
 // ── 1. upstream ────────────────────────────────────────────────────────────
+const pinned = readFileSync(BRIDGE_JSON, 'utf8')
 const up = JSON.parse(lastLine(node('upstream.mjs', [bridgeName, '--bump']).stdout))
 console.log(`upstream: ${JSON.stringify(up)}`)
 
 if (up.newer) {
   const label = `upstream ${up.latest}`
+  // Users' CLIs keep updating while we cannot follow upstream: if the new release does not build or
+  // fails ABC, put the pin back and still check the newest CLI against what we have published.
+  if (PAIRING) {
+    afterFailure = () => {
+      writeFileSync(BRIDGE_JSON, pinned)
+      console.log(`${label} not followed; checking the newest ${bridgeFile().cli.name} against the published release`)
+      verifyNewCli()
+    }
+  }
   const tarball = buildOrReport(label)
   const cli = PAIRING ? abcOrReport(tarball, label) : null
+  afterFailure = null
   publishOrReport(tarball, up.version)
   if (PAIRING) node('compat.mjs', ['add-release', bridgeName, up.version, up.latest, cli, `abc (CI, upstream ${up.latest})`])
   commitAndPush(`${bridgeName}: ${up.version} = upstream ${up.latest} + patches${PAIRING ? `; verified with ${bridgeFile().cli.name} ${cli}` : ''}`)
@@ -161,13 +194,4 @@ if (!PAIRING) {
 }
 
 // ── 2. new CLI version against our newest release ──────────────────────────
-const newest = JSON.parse(lastLine(node('compat.mjs', ['newest', bridgeName]).stdout))
-if (newest.verified.some((v) => v.cli === latestCli())) {
-  console.log(`up to date: ${bridgeName}@${newest.version} already verified with ${latestCli()}`)
-  process.exit(0)
-}
-const r = abc(installBridge(`${bridgeFile().package}@${newest.version}`), installCli(latestCli()))
-if (!r.ok) report(`${bridgeName}@${newest.version} fails ABC with ${bridgeFile().cli.name} ${latestCli()}`, fence(r.verdict))
-node('compat.mjs', ['record-verified', bridgeName, newest.version, latestCli(), 'abc (CI)'])
-commitAndPush(`${bridgeName}@${newest.version}: verified with ${bridgeFile().cli.name} ${latestCli()}`)
-publishCompat()
+verifyNewCli()
