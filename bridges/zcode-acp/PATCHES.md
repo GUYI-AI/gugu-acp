@@ -8,7 +8,7 @@ Measurements behind each patch: gugu-base `notes/2026-10-16-zcode-harness/` (ZCo
 
 ## 0001 `_session/steering` — a mid-turn message joins the running turn
 
-- **What**: adds the ACP extension method `_session/steering`, with the same name and contract as claude-agent-acp's and pi-acp's 0001:
+- **What**: adds the ACP extension method `_session/steering`, with the same name and contract as claude-agent-acp's and upstream pi-acp's (since v0.0.36):
   - while a turn runs, it answers `injected`;
   - when idle, it answers `promptRequired` + `noRunningTurn` if the client asked for that through `_meta.steering.idleBehavior`;
   - otherwise it starts a new turn and answers `startedNewTurn`.
