@@ -1,162 +1,104 @@
-From 86cde9dd418ec07a3fbfe8227a0175f1bf9f5009 Mon Sep 17 00:00:00 2001
+From 9bd4855b57eecec830218cfeb3b7697a0aa5b045 Mon Sep 17 00:00:00 2001
 From: shuxueshuxue <98064968+shuxueshuxue@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 20:39:13 -0500
-Subject: [PATCH] gugu: a turn pi could not finish ends as failed, and a retry
- writes nothing into the reply
+Subject: [PATCH] gugu: a failed turn keeps pi's words, and a retry writes
+ nothing into the reply
 
-Why: when a model call failed, pi-acp answered session/prompt with
-end_turn, whatever the cause (credits refused, key refused, connection
-gone, reply cut off). Gugu then showed the turn as finished, with no
-reason. pi retries a failed call as a new assistant message, so the last
-assistant message of a turn says how the turn ended: on an error the
-prompt is now rejected with the words pi recorded. A turn the person
-stopped, during a retry too, still ends as cancelled.
+Why: Gugu reads a turn twice, live over ACP and later from pi's session
+file, and shows the failure from the words pi recorded. Since v0.0.36
+upstream rejects a failed turn itself (#133) but rewrites those words: an
+"Internal error: " prefix, the JSON body unpacked, "(after 3 retries)"
+appended. Gugu would then miss a reply that was cut off ("terminated",
+"Stream ended without finish_reason") and word the live and the reopened
+turn differently. A failed model call is rejected in exactly the words pi
+recorded; a sign-in failure keeps upstream's classification.
 
-pi-acp also wrote its own English status lines for retries and
-automatic compaction into the reply as if the agent had said them
-("Retrying (attempt 1/3...)", "Retry finished, resuming."). They are
-gone. Each assistant message now carries its own ACP messageId, so what
-a broken reply had already said does not run into the reply after it.
+pi-acp also writes its own English status lines for retries and automatic
+compaction into the reply as if the agent had said them ("Retrying
+(attempt 1/3...)", "Retry finished, resuming."). They are gone. Each
+assistant message carries its own ACP messageId, so what a broken reply
+had already said does not run into the reply after it.
 
-Upstream: none yet. The rejection and the messageId fit upstream as is.
+Upstream: none yet.
 
-Drop when: upstream pi-acp rejects a prompt whose last model call failed
-and no longer writes retry and compaction notes as agent message text.
+Drop when: upstream pi-acp rejects a failed turn with pi's words
+unchanged, writes no retry or compaction notes as agent message text, and
+gives each assistant message a messageId.
 ---
- src/acp/agent.ts                      |   8 +-
- src/acp/session.ts                    |  96 ++++------
- test/component/session-events.test.ts | 243 +++++++-------------------
- test/unit/session-restore.test.ts     |   5 +-
- 4 files changed, 99 insertions(+), 253 deletions(-)
+ src/acp/session.ts                          |  88 +++-----
+ test/component/prompt-error-wire.test.ts    |   4 +-
+ test/component/session-errors.test.ts       |   8 +-
+ test/component/session-events.test.ts       | 219 +-------------------
+ test/component/session-turn-failure.test.ts |  71 +++++++
+ 5 files changed, 109 insertions(+), 281 deletions(-)
+ create mode 100644 test/component/session-turn-failure.test.ts
 
-diff --git a/src/acp/agent.ts b/src/acp/agent.ts
-index 2030a6a..5cdc9df 100644
---- a/src/acp/agent.ts
-+++ b/src/acp/agent.ts
-@@ -19,7 +19,6 @@ import {
-   type SetSessionConfigOptionResponse,
-   type SetSessionModeRequest,
-   type SetSessionModeResponse,
--  type StopReason,
-   type DeleteSessionRequest,
-   type DeleteSessionResponse,
-   type ContentBlock,
-@@ -934,12 +933,7 @@ export class PiAcpAgent implements ACPAgent {
-     }
- 
-     const receipt: PromptReceipt = {}
--    const result = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined, receipt)
--
--    // ACP StopReason does not include "error"; if pi fails we map to end_turn for now,
--    // unless we know this was a cancellation.
--    const stopReason: StopReason =
--      result === 'error' ? (session.wasCancelRequested() ? 'cancelled' : 'end_turn') : result
-+    const stopReason = await session.prompt(message, images, promptToSessionTitle(params.prompt) ?? undefined, receipt)
- 
-     // ACP `userMessageId`: pi's own id for the user's message (its session entry), the id its session file keeps.
-     return { stopReason, ...(receipt.userMessageId ? { userMessageId: receipt.userMessageId } : {}) }
 diff --git a/src/acp/session.ts b/src/acp/session.ts
-index d65269f..f7c8885 100644
+index 9f93cc9..b273a2e 100644
 --- a/src/acp/session.ts
 +++ b/src/acp/session.ts
-@@ -42,7 +42,7 @@ type SessionCreateParams = {
-   piCommand?: string
- }
- 
--export type StopReason = 'end_turn' | 'cancelled' | 'error'
-+export type StopReason = 'end_turn' | 'cancelled'
- 
- /** What pi recorded for a prompt: the id of the session entry holding the user's message. */
- export type PromptReceipt = { userMessageId?: string }
-@@ -52,6 +52,8 @@ type PendingTurn = {
-   receipt?: PromptReceipt
-   /** The read of the prompt's user entry, started at its `message_end`; the turn settles after it. */
-   userEntryRead?: Promise<void>
-+  /** What the last assistant message ended on, when that was an error. */
-+  failure?: string
-   resolve: (reason: StopReason) => void
-   reject: (err: unknown) => void
- }
-@@ -329,6 +331,10 @@ export class PiAcpSession {
-   // completes only when `agent_settled` is emitted.
-   private inAgentLoop = false
- 
+@@ -426,6 +426,9 @@ export class PiAcpSession {
+   private messageHasThinking = false
+   private answerShown = false
+   private heldAnswer = ''
 +  // The assistant message being streamed. pi starts a new one for every model call, a retry included, so
 +  // what a broken reply had already said does not run into the reply that follows it.
 +  private replyId: string = crypto.randomUUID()
-+
-   // For ACP diff support: capture file contents before edit/write mutations,
-   // then emit ToolCallContent {type:"diff"}. Compatible structured edit/write
-   // events may need to be implemented in pi in the future.
-@@ -441,10 +447,6 @@ export class PiAcpSession {
-     await this.proc.abort()
+   private heldAnswerIndex: number | undefined
+   private heldAnswerSince = 0
+   private answerHoldTimer: NodeJS.Timeout | null = null
+@@ -715,6 +718,7 @@ export class PiAcpSession {
+     if (!buffered) return
+     this.emitImmediate({
+       sessionUpdate: buffered.sessionUpdate,
++      messageId: this.replyId,
+       content: { type: 'text', text: buffered.text } satisfies ContentBlock
+     })
+   }
+@@ -724,7 +728,11 @@ export class PiAcpSession {
+     if (this.deltaBuffer && this.deltaBuffer.sessionUpdate !== sessionUpdate) this.flushDeltaBuffer()
+     // An idle stream sends its first delta at once; deltas within the following window are batched.
+     if (!this.deltaBuffer && !this.deltaFlushTimer && this.emitQueueDepth === 0) {
+-      this.emitImmediate({ sessionUpdate, content: { type: 'text', text } satisfies ContentBlock })
++      this.emitImmediate({
++        sessionUpdate,
++        messageId: this.replyId,
++        content: { type: 'text', text } satisfies ContentBlock
++      })
+       this.deltaFlushTimer = setTimeout(() => this.flushDeltaBuffer(), this.deltaFlushDelayMs())
+       return
+     }
+@@ -913,7 +921,7 @@ export class PiAcpSession {
+     this.heldAnswer = ''
+     if (!text) return
+     this.answerShown = true
+-    this.emit({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
++    this.emit({ sessionUpdate: 'agent_message_chunk', messageId: this.replyId, content: { type: 'text', text } })
    }
  
--  wasCancelRequested(): boolean {
--    return this.cancelRequested
--  }
--
-   async setSessionName(name: string): Promise<void> {
-     return this.enqueueTitleUpdate(async () => {
-       await this.proc.setSessionName(name)
-@@ -536,8 +538,10 @@ export class PiAcpSession {
+   private holdAnswer(): void {
+@@ -1007,6 +1015,11 @@ export class PiAcpSession {
  
-     await this.pendingTurn?.userEntryRead
- 
--    const reason: StopReason = this.cancelRequested ? 'cancelled' : 'end_turn'
--    this.pendingTurn?.resolve(reason)
-+    const turn = this.pendingTurn
-+    if (this.cancelRequested) turn?.resolve('cancelled')
-+    else if (turn?.failure !== undefined) turn.reject(turnError(turn.failure))
-+    else turn?.resolve('end_turn')
-     this.pendingTurn = null
-     this.inAgentLoop = false
- 
-@@ -633,12 +637,9 @@ export class PiAcpSession {
-       void this.flushEmits().finally(() => {
-         // If this looks like an auth/config issue, surface AUTH_REQUIRED so clients can offer terminal login.
-         const authErr = maybeAuthRequiredError(err)
--        if (authErr) {
--          this.pendingTurn?.reject(authErr)
--        } else {
--          const reason: StopReason = this.cancelRequested ? 'cancelled' : 'error'
--          this.pendingTurn?.resolve(reason)
--        }
-+        if (authErr) this.pendingTurn?.reject(authErr)
-+        else if (this.cancelRequested) this.pendingTurn?.resolve('cancelled')
-+        else this.pendingTurn?.reject(turnError((err as Error)?.message ?? String(err)))
- 
-         this.pendingTurn = null
-         this.inAgentLoop = false
-@@ -682,6 +683,11 @@ export class PiAcpSession {
+     switch (type) {
+       case 'message_start': {
++        if ((ev as any).message?.role === 'assistant') {
++          // Text still batched belongs to the message before this one.
++          this.flushDeltaBuffer()
++          this.replyId = crypto.randomUUID()
++        }
+         this.messageHasThinking = false
+         this.answerShown = false
          break
-       }
- 
-+      case 'message_start': {
-+        if ((ev as any).message?.role === 'assistant') this.replyId = crypto.randomUUID()
-+        break
-+      }
-+
-       case 'message_update': {
-         const ame = (ev as any).assistantMessageEvent
- 
-@@ -689,6 +695,7 @@ export class PiAcpSession {
-         if (ame?.type === 'text_delta' && typeof ame.delta === 'string') {
-           this.emit({
-             sessionUpdate: 'agent_message_chunk',
-+            messageId: this.replyId,
-             content: { type: 'text', text: ame.delta } satisfies ContentBlock
-           })
+@@ -1037,7 +1050,7 @@ export class PiAcpSession {
            break
-@@ -697,6 +704,7 @@ export class PiAcpSession {
-         if (ame?.type === 'thinking_delta' && typeof ame.delta === 'string') {
-           this.emit({
-             sessionUpdate: 'agent_thought_chunk',
-+            messageId: this.replyId,
-             content: { type: 'text', text: ame.delta } satisfies ContentBlock
-           })
-           break
-@@ -945,44 +953,6 @@ export class PiAcpSession {
+         const reason = stringProp(message, 'stopReason')
+         this.pendingTurn.completionReason = reason === 'length' ? 'max_tokens' : 'end_turn'
+-        if (reason === 'error') this.pendingTurn.error = toPromptError(stringProp(message, 'errorMessage'))
++        if (reason === 'error') this.pendingTurn.error = modelCallError(stringProp(message, 'errorMessage'))
+         else if (reason === 'aborted') this.cancelRequested = true
+         else if (reason) this.pendingTurn.error = undefined
+         break
+@@ -1352,49 +1365,16 @@ export class PiAcpSession {
          break
        }
  
@@ -168,7 +110,27 @@ index d65269f..f7c8885 100644
 -        break
 -      }
 -
--      case 'auto_retry_end': {
+       case 'auto_retry_end': {
+         if (ev.success === false) {
+           if (this.pendingTurn) {
+             const reason = stringProp(ev, 'finalError')?.trim()
+-            const error = toPromptError(reason || this.pendingTurn.error)
+-            const attempt = ev.attempt
+-            this.pendingTurn.error =
+-              typeof attempt === 'number' && Number.isSafeInteger(attempt) && attempt > 0
+-                ? new RequestError(
+-                    error.code,
+-                    `${error.message} (after ${attempt} ${attempt === 1 ? 'retry' : 'retries'})`,
+-                    error.data
+-                  )
+-                : error
++            this.pendingTurn.error = reason
++              ? modelCallError(reason)
++              : (this.pendingTurn.error ?? toPromptError(undefined))
+           }
+           break
+         }
+-        if (ev.success !== true) break
 -        this.emit({
 -          sessionUpdate: 'agent_message_chunk',
 -          content: { type: 'text', text: 'Retry finished, resuming.' } satisfies ContentBlock
@@ -176,7 +138,9 @@ index d65269f..f7c8885 100644
 -        break
 -      }
 -
+-      case 'compaction_start':
 -      case 'auto_compaction_start': {
+-        if (ev.reason === 'manual') break
 -        this.emit({
 -          sessionUpdate: 'agent_message_chunk',
 -          content: {
@@ -184,10 +148,14 @@ index d65269f..f7c8885 100644
 -            text: 'Context nearing limit, running automatic compaction...'
 -          } satisfies ContentBlock
 -        })
--        break
--      }
--
--      case 'auto_compaction_end': {
+         break
+       }
+ 
+@@ -1410,14 +1390,6 @@ export class PiAcpSession {
+           if (this.pendingTurn) this.pendingTurn.error = toPromptError(ev.errorMessage)
+           break
+         }
+-        if (!ev.result) break
 -        this.emit({
 -          sessionUpdate: 'agent_message_chunk',
 -          content: {
@@ -195,57 +163,110 @@ index d65269f..f7c8885 100644
 -            text: 'Automatic compaction finished; context was summarized to continue the session.'
 -          } satisfies ContentBlock
 -        })
--        break
--      }
--
-       case 'agent_start': {
-         this.inAgentLoop = true
-         break
-@@ -1005,9 +975,15 @@ export class PiAcpSession {
-         // pi appends a message's session entry right after emitting its `message_end`.
-         // The first user message of a turn is its prompt (later ones are steers).
-         const turn = this.pendingTurn
--        if (turn?.receipt && !turn.userEntryRead && (ev as any).message?.role === 'user') {
-+        const message = (ev as any).message
-+        if (turn?.receipt && !turn.userEntryRead && message?.role === 'user') {
-           turn.userEntryRead = this.readPromptEntry(turn.receipt)
-         }
-+        // pi retries a failed model call as a new assistant message, so the last one says how the turn ended.
-+        if (turn && message?.role === 'assistant') {
-+          turn.failure =
-+            message.stopReason === 'error' ? String(message.errorMessage || 'The model call failed') : undefined
-+        }
          break
        }
  
-@@ -1157,19 +1133,9 @@ function optionIndex(optionId: string): number | null {
+@@ -1640,21 +1612,13 @@ function optionIndex(optionId: string): number | null {
    return Number.isSafeInteger(index) && index >= 0 && String(index) === rawIndex ? index : null
  }
  
 -function formatAutoRetryMessage(ev: PiRpcEvent): string {
--  const attempt = Number((ev as any).attempt)
--  const maxAttempts = Number((ev as any).maxAttempts)
--  const delayMs = Number((ev as any).delayMs)
+-  const attempt = Number(ev.attempt)
+-  const maxAttempts = Number(ev.maxAttempts)
+-  const delayMs = Number(ev.delayMs)
+-  const reason = stringProp(ev, 'errorMessage')?.trim()
+-  const suffix = reason ? ` ${reason}` : ''
 -
 -  if (!Number.isFinite(attempt) || !Number.isFinite(maxAttempts) || !Number.isFinite(delayMs)) {
--    return 'Retrying...'
+-    return `Retrying...${suffix}`
 -  }
 -
 -  let delaySeconds = Math.round(delayMs / 1000)
 -  if (delayMs > 0 && delaySeconds === 0) delaySeconds = 1
 -
--  return `Retrying (attempt ${attempt}/${maxAttempts}, waiting ${delaySeconds}s)...`
-+/** A turn that ended on an error, in the words pi or the model service gave for it. */
-+function turnError(words: string): RequestError {
-+  return new RequestError(-32603, words, { details: words })
+-  return `Retrying (attempt ${attempt}/${maxAttempts}, waiting ${delaySeconds}s)...${suffix}`
++/**
++ * A failed model call, in exactly the words pi recorded: the client reads the saved turn from pi's session file
++ * and compares the two. A sign-in failure keeps upstream's classification.
++ */
++function modelCallError(words: string | null): RequestError {
++  const error = toPromptError(words)
++  return words && error.code === -32603 ? new RequestError(-32603, words) : error
  }
  
- function toToolKind(toolName: string): ToolKind {
+ export function toToolKind(toolName: string): ToolKind {
+diff --git a/test/component/prompt-error-wire.test.ts b/test/component/prompt-error-wire.test.ts
+index 1011d14..3ddf28c 100644
+--- a/test/component/prompt-error-wire.test.ts
++++ b/test/component/prompt-error-wire.test.ts
+@@ -61,7 +61,7 @@ test('ACP serializes provider failure after partial output and allows the next p
+ 
+   await assert.rejects(prompt('one'), {
+     code: -32603,
+-    message: 'Internal error: 429: Monthly usage limit reached'
++    message: '429: {"message":"Monthly usage limit reached"}'
+   })
+   assert.deepEqual(texts(), ['Partial answer'])
+ 
+@@ -118,7 +118,7 @@ for (const source of ['message', 'retry', 'rpc']) {
+ 
+       await assert.rejects(prompt('one'), {
+         code: -32000,
+-        message: `Authentication required: 401: Your authentication token is invalid.${source === 'retry' ? ' (after 3 retries)' : ''}`,
++        message: `Authentication required: 401: Your authentication token is invalid.`,
+         data: { authMethods: getAuthMethods() }
+       })
+       assert.deepEqual(texts(), [])
+diff --git a/test/component/session-errors.test.ts b/test/component/session-errors.test.ts
+index c458fbc..79b1a97 100644
+--- a/test/component/session-errors.test.ts
++++ b/test/component/session-errors.test.ts
+@@ -161,7 +161,7 @@ test('retry exhaustion reports finalError without claiming to resume', async ()
+   const { session, proc, conn } = setup()
+   const failed = assert.rejects(session.prompt('one'), {
+     code: -32603,
+-    message: 'Internal error: Provider unavailable (after 3 retries)'
++    message: 'Provider unavailable'
+   })
+   proc.emit({ type: 'auto_retry_end', success: false, finalError: 'Provider unavailable', attempt: 3 })
+   proc.emit({ type: 'agent_settled' })
+@@ -173,7 +173,7 @@ test('retry exhaustion without finalError retains the last provider explanation'
+   const { session, proc } = setup()
+   const failed = assert.rejects(session.prompt('one'), {
+     code: -32603,
+-    message: 'Internal error: 503: Service unavailable (after 1 retry)'
++    message: '503: Service unavailable'
+   })
+   assistant(proc, 'error', '503: Service unavailable')
+   proc.emit({ type: 'auto_retry_end', success: false, attempt: 1 })
+@@ -181,12 +181,12 @@ test('retry exhaustion without finalError retains the last provider explanation'
+   await failed
+ })
+ 
+-test('retry exhaustion omits missing or invalid attempt counts', async () => {
++test('retry exhaustion reports the same words whatever the attempt count', async () => {
+   for (const attempt of [undefined, null, 0, -1, 1.5, '3', NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+     const { session, proc } = setup()
+     const failed = assert.rejects(session.prompt('one'), {
+       code: -32603,
+-      message: 'Internal error: Provider unavailable'
++      message: 'Provider unavailable'
+     })
+     proc.emit({ type: 'auto_retry_end', success: false, finalError: 'Provider unavailable', attempt })
+     proc.emit({ type: 'agent_settled' })
 diff --git a/test/component/session-events.test.ts b/test/component/session-events.test.ts
-index c30373c..4730e47 100644
+index 8755893..6dbfae1 100644
 --- a/test/component/session-events.test.ts
 +++ b/test/component/session-events.test.ts
-@@ -28,7 +28,9 @@ test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
+@@ -4,7 +4,6 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
+ import { tmpdir } from 'node:os'
+ import { join, resolve } from 'node:path'
+ import { PiAcpSession } from '../../src/acp/session.js'
+-import type { PiRpcProcess } from '../../src/pi-rpc/process.js'
+ import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
+ 
+ // Assistant text and reasoning deltas are batched for 100-250 ms before they are sent.
+@@ -31,7 +30,9 @@ test('PiAcpSession: emits agent_message_chunk for text_delta', async () => {
  
    assert.equal(conn.updates.length, 1)
    assert.equal(conn.updates[0]!.sessionId, 's1')
@@ -256,7 +277,7 @@ index c30373c..4730e47 100644
      sessionUpdate: 'agent_message_chunk',
      content: { type: 'text', text: 'hi' }
    })
-@@ -56,7 +58,9 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
+@@ -58,7 +59,9 @@ test('PiAcpSession: emits agent_thought_chunk for thinking_delta', async () => {
  
    assert.equal(conn.updates.length, 1)
    assert.equal(conn.updates[0]!.sessionId, 's1')
@@ -267,7 +288,7 @@ index c30373c..4730e47 100644
      sessionUpdate: 'agent_thought_chunk',
      content: { type: 'text', text: 'thinking...' }
    })
-@@ -268,83 +272,19 @@ test('PiAcpSession: cancels unsupported input and editor extension UI requests w
+@@ -688,216 +691,6 @@ test('PiAcpSession: cancels unsupported input and editor extension UI requests w
    assert.match((conn.updates[1]!.update as any).content.text, /editor UI request is not supported/)
  })
  
@@ -280,8 +301,7 @@ index c30373c..4730e47 100644
 -    cwd: process.cwd(),
 -    mcpServers: [],
 -    proc: proc as any,
--    conn: asAgentConn(conn),
--    fileCommands: []
+-    conn: asAgentConn(conn)
 -  })
 -
 -  proc.emit({ type: 'auto_retry_start', attempt: 2, maxAttempts: 5, delayMs: 2400 })
@@ -304,8 +324,7 @@ index c30373c..4730e47 100644
 -    cwd: process.cwd(),
 -    mcpServers: [],
 -    proc: proc as any,
--    conn: asAgentConn(conn),
--    fileCommands: []
+-    conn: asAgentConn(conn)
 -  })
 -
 -  proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 1 })
@@ -328,59 +347,56 @@ index c30373c..4730e47 100644
 -    cwd: process.cwd(),
 -    mcpServers: [],
 -    proc: proc as any,
--    conn: asAgentConn(conn),
--    fileCommands: []
+-    conn: asAgentConn(conn)
 -  })
 -
 -  proc.emit({ type: 'auto_retry_start', attempt: 'oops', maxAttempts: null, delayMs: 'bad' } as any)
 -
 -  await new Promise(r => setTimeout(r, 0))
-+/** One assistant message as pi reports it: what it wrote, and how it ended. */
-+function reply(proc: FakePiRpcProcess, text: string, end: { stopReason: string; errorMessage?: string }) {
-+  proc.emit({ type: 'message_start', message: { role: 'assistant' } } as any)
-+  if (text) proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: text } } as any)
-+  proc.emit({ type: 'message_end', message: { role: 'assistant', ...end } } as any)
-+}
- 
+-
 -  assert.equal(conn.updates.length, 1)
 -  assert.deepEqual(conn.updates[0]!.update, {
 -    sessionUpdate: 'agent_message_chunk',
 -    content: { type: 'text', text: 'Retrying...' }
 -  })
 -})
-+const cutOff = { stopReason: 'error', errorMessage: 'Stream ended without finish_reason' }
- 
--test('PiAcpSession: omits raw errorMessage content from surfaced auto_retry_start status text', async () => {
-+function promptedSession() {
-   const conn = new FakeAgentSideConnection()
-   const proc = new FakePiRpcProcess()
+-
+-test('PiAcpSession: reports the reason for each retry, including retries with malformed timing', async () => {
+-  const conn = new FakeAgentSideConnection()
+-  const proc = new FakePiRpcProcess()
 -
 -  new PiAcpSession({
-+  const session = new PiAcpSession({
-     sessionId: 's1',
-     cwd: process.cwd(),
-     mcpServers: [],
-@@ -352,103 +292,69 @@ test('PiAcpSession: omits raw errorMessage content from surfaced auto_retry_star
-     conn: asAgentConn(conn),
-     fileCommands: []
-   })
-+  return { conn, proc, session, turn: session.prompt('hi') }
-+}
- 
+-    sessionId: 's1',
+-    cwd: process.cwd(),
+-    mcpServers: [],
+-    proc: proc as unknown as PiRpcProcess,
+-    conn: asAgentConn(conn)
+-  })
+-
 -  proc.emit({
 -    type: 'auto_retry_start',
 -    attempt: 1,
 -    maxAttempts: 4,
 -    delayMs: 1500,
--    errorMessage: 'provider overloaded: 529'
--  } as any)
+-    errorMessage: '  provider overloaded: 529  '
+-  })
+-  proc.emit({ type: 'auto_retry_start', attempt: 2, maxAttempts: 4, delayMs: 3000, errorMessage: 'Connection reset' })
+-  proc.emit({ type: 'auto_retry_start', attempt: 'oops', errorMessage: 'Still unavailable' })
+-  for (const errorMessage of [undefined, '', '  ', 123, null]) {
+-    proc.emit({ type: 'auto_retry_start', attempt: 3, maxAttempts: 4, delayMs: 1000, errorMessage })
+-  }
 -
 -  await new Promise(r => setTimeout(r, 0))
 -
--  assert.equal(conn.updates.length, 1)
--  assert.equal(conn.updates[0]!.update.sessionUpdate, 'agent_message_chunk')
--  assert.equal((conn.updates[0]!.update as any).content.text, 'Retrying (attempt 1/4, waiting 2s)...')
--  assert.equal((conn.updates[0]!.update as any).content.text.includes('provider overloaded'), false)
+-  assert.deepEqual(
+-    conn.updates.map(({ update }) => update),
+-    [
+-      'Retrying (attempt 1/4, waiting 2s)... provider overloaded: 529',
+-      'Retrying (attempt 2/4, waiting 3s)... Connection reset',
+-      'Retrying... Still unavailable',
+-      ...Array<string>(5).fill('Retrying (attempt 3/4, waiting 1s)...')
+-    ].map(text => ({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }))
+-  )
 -})
 -
 -test('PiAcpSession: emits agent_message_chunk for auto_retry_end', async () => {
@@ -392,24 +408,11 @@ index c30373c..4730e47 100644
 -    cwd: process.cwd(),
 -    mcpServers: [],
 -    proc: proc as any,
--    conn: asAgentConn(conn),
--    fileCommands: []
+-    conn: asAgentConn(conn)
 -  })
-+const chunks = (conn: FakeAgentSideConnection) =>
-+  conn.updates.map(u => u.update as any).filter(u => u.sessionUpdate === 'agent_message_chunk')
- 
-+test('PiAcpSession: a retry and a compaction write nothing into the answer, and the retried reply is a message of its own', async () => {
-+  const { conn, proc, turn } = promptedSession()
-+  proc.emit({ type: 'agent_start' })
-+  reply(proc, 'Half', cutOff)
-+  proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: 'cut' } as any)
-+  proc.emit({ type: 'auto_compaction_start' } as any)
-+  proc.emit({ type: 'auto_compaction_end' } as any)
-   proc.emit({ type: 'auto_retry_end' } as any)
-+  reply(proc, 'Whole', { stopReason: 'stop' })
-+  proc.emit({ type: 'agent_end' })
-+  proc.emit({ type: 'agent_settled' } as any)
- 
+-
+-  proc.emit({ type: 'auto_retry_end', success: true })
+-
 -  await new Promise(r => setTimeout(r, 0))
 -
 -  assert.equal(conn.updates.length, 1)
@@ -417,14 +420,8 @@ index c30373c..4730e47 100644
 -    sessionUpdate: 'agent_message_chunk',
 -    content: { type: 'text', text: 'Retry finished, resuming.' }
 -  })
-+  assert.equal(await turn, 'end_turn')
-+  assert.deepEqual(
-+    chunks(conn).map(u => u.content.text),
-+    ['Half', 'Whole']
-+  )
-+  assert.equal(new Set(chunks(conn).map(u => u.messageId)).size, 2)
- })
- 
+-})
+-
 -test('PiAcpSession: emits agent_message_chunk for auto_compaction_start', async () => {
 -  const conn = new FakeAgentSideConnection()
 -  const proc = new FakePiRpcProcess()
@@ -434,8 +431,7 @@ index c30373c..4730e47 100644
 -    cwd: process.cwd(),
 -    mcpServers: [],
 -    proc: proc as any,
--    conn: asAgentConn(conn),
--    fileCommands: []
+-    conn: asAgentConn(conn)
 -  })
 -
 -  proc.emit({ type: 'auto_compaction_start' } as any)
@@ -447,16 +443,8 @@ index c30373c..4730e47 100644
 -    sessionUpdate: 'agent_message_chunk',
 -    content: { type: 'text', text: 'Context nearing limit, running automatic compaction...' }
 -  })
-+test('PiAcpSession: a turn whose last reply failed is rejected with what pi recorded', async () => {
-+  for (const errorMessage of ['Stream ended without finish_reason', '402: Your credits ran out', 'terminated']) {
-+    const { proc, turn } = promptedSession()
-+    reply(proc, '', cutOff)
-+    reply(proc, 'Half', { stopReason: 'error', errorMessage })
-+    proc.emit({ type: 'agent_settled' } as any)
-+    await assert.rejects(turn, { message: errorMessage, code: -32603 })
-+  }
- })
- 
+-})
+-
 -test('PiAcpSession: emits agent_message_chunk for auto_compaction_end', async () => {
 -  const conn = new FakeAgentSideConnection()
 -  const proc = new FakePiRpcProcess()
@@ -466,24 +454,13 @@ index c30373c..4730e47 100644
 -    cwd: process.cwd(),
 -    mcpServers: [],
 -    proc: proc as any,
--    conn: asAgentConn(conn),
--    fileCommands: []
+-    conn: asAgentConn(conn)
 -  })
 -
--  proc.emit({ type: 'auto_compaction_end' } as any)
+-  proc.emit({ type: 'auto_compaction_end', result: { summary: 'Summarized context' }, aborted: false })
 -
 -  await new Promise(r => setTimeout(r, 0))
-+test('PiAcpSession: the prompt after a failed one starts clean', async () => {
-+  const { proc, session, turn } = promptedSession()
-+  reply(proc, '', cutOff)
-+  proc.emit({ type: 'agent_settled' } as any)
-+  await assert.rejects(turn)
-+  const next = session.prompt('again')
-+  reply(proc, 'Whole', { stopReason: 'stop' })
-+  proc.emit({ type: 'agent_settled' } as any)
-+  assert.equal(await next, 'end_turn')
-+})
- 
+-
 -  assert.equal(conn.updates.length, 1)
 -  assert.deepEqual(conn.updates[0]!.update, {
 -    sessionUpdate: 'agent_message_chunk',
@@ -492,38 +469,25 @@ index c30373c..4730e47 100644
 -      text: 'Automatic compaction finished; context was summarized to continue the session.'
 -    }
 -  })
-+test('PiAcpSession: a stop during a retry ends the turn as stopped, not as failed', async () => {
-+  const { proc, session, turn } = promptedSession()
-+  reply(proc, '', cutOff)
-+  proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 2000 } as any)
-+  await session.cancel()
-+  proc.emit({ type: 'agent_settled' } as any)
-+  assert.equal(await turn, 'cancelled')
- })
- 
+-})
+-
 -test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with text_delta events', async () => {
-+test('PiAcpSession: a prompt pi refused is rejected with its reason', async () => {
-   const conn = new FakeAgentSideConnection()
-   const proc = new FakePiRpcProcess()
+-  const conn = new FakeAgentSideConnection()
+-  const proc = new FakePiRpcProcess()
 -
 -  new PiAcpSession({
-+  proc.prompt = async () => {
-+    throw new Error('pi process exited')
-+  }
-+  const session = new PiAcpSession({
-     sessionId: 's1',
-     cwd: process.cwd(),
-     mcpServers: [],
-@@ -456,24 +362,7 @@ test('PiAcpSession: preserves ordering when auto_retry_start is interleaved with
-     conn: asAgentConn(conn),
-     fileCommands: []
-   })
+-    sessionId: 's1',
+-    cwd: process.cwd(),
+-    mcpServers: [],
+-    proc: proc as any,
+-    conn: asAgentConn(conn)
+-  })
 -
 -  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'before ' } })
 -  proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 2, delayMs: 2000 } as any)
 -  proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: 'after' } })
 -
--  await new Promise(r => setTimeout(r, 0))
+-  await afterDeltaWindow()
 -
 -  assert.deepEqual(
 -    conn.updates.map(u => u.update),
@@ -536,26 +500,88 @@ index c30373c..4730e47 100644
 -      { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'after' } }
 -    ]
 -  )
-+  await assert.rejects(session.prompt('hi'), { message: 'pi process exited' })
- })
- 
- test('PiAcpSession: emits streamed tool locations from pi path args', async () => {
-diff --git a/test/unit/session-restore.test.ts b/test/unit/session-restore.test.ts
-index 3762067..aea5379 100644
---- a/test/unit/session-restore.test.ts
-+++ b/test/unit/session-restore.test.ts
-@@ -38,10 +38,7 @@ test('PiAcpAgent: prompt auto-restores a missing session from SessionStore', asy
-       promptCalls.push({ message, images })
-       return 'end_turn'
-     },
--    async cancel() {},
--    wasCancelRequested() {
--      return false
--    }
-+    async cancel() {}
-   }))
- 
-   const originalSpawn = PiRpcProcess.spawn
+-})
+-
+ test('PiAcpSession: waits for streamed tool paths to complete before emitting locations', async () => {
+   const conn = new FakeAgentSideConnection()
+   const proc = new FakePiRpcProcess()
+diff --git a/test/component/session-turn-failure.test.ts b/test/component/session-turn-failure.test.ts
+new file mode 100644
+index 0000000..1144ee3
+--- /dev/null
++++ b/test/component/session-turn-failure.test.ts
+@@ -0,0 +1,71 @@
++import test from 'node:test'
++import assert from 'node:assert/strict'
++
++import { PiAcpSession } from '../../src/acp/session.js'
++import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
++
++/** One assistant message as pi reports it: what it wrote, and how it ended. */
++function reply(proc: FakePiRpcProcess, text: string, end: { stopReason: string; errorMessage?: string }) {
++  proc.emit({ type: 'message_start', message: { role: 'assistant' } } as any)
++  if (text) proc.emit({ type: 'message_update', assistantMessageEvent: { type: 'text_delta', delta: text } } as any)
++  proc.emit({ type: 'message_end', message: { role: 'assistant', ...end } } as any)
++}
++
++const cutOff = { stopReason: 'error', errorMessage: 'Stream ended without finish_reason' }
++
++function promptedSession() {
++  const conn = new FakeAgentSideConnection()
++  const proc = new FakePiRpcProcess()
++  const session = new PiAcpSession({
++    sessionId: 's1',
++    cwd: process.cwd(),
++    mcpServers: [],
++    proc: proc as any,
++    conn: asAgentConn(conn)
++  })
++  return { conn, proc, session, turn: session.prompt('hi') }
++}
++
++const chunks = (conn: FakeAgentSideConnection) =>
++  conn.updates.map(u => u.update as any).filter(u => u.sessionUpdate === 'agent_message_chunk')
++
++test('PiAcpSession: a retry and a compaction write nothing into the answer, and each reply is its own message', async () => {
++  const { conn, proc, turn } = promptedSession()
++  proc.emit({ type: 'agent_start' })
++  reply(proc, 'Half', cutOff)
++  proc.emit({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 2000, errorMessage: 'cut' } as any)
++  proc.emit({ type: 'auto_retry_end', success: true } as any)
++  proc.emit({ type: 'compaction_start', reason: 'threshold' } as any)
++  proc.emit({ type: 'compaction_end', reason: 'threshold', result: { summary: 'Summary' } } as any)
++  reply(proc, 'Whole', { stopReason: 'stop' })
++  proc.emit({ type: 'agent_end' })
++  proc.emit({ type: 'agent_settled' } as any)
++  assert.equal(await turn, 'end_turn')
++  assert.deepEqual(
++    chunks(conn).map(u => u.content.text),
++    ['Half', 'Whole']
++  )
++  assert.equal(
++    new Set(
++      chunks(conn)
++        .map(u => u.messageId)
++        .filter(Boolean)
++    ).size,
++    2
++  )
++})
++
++test('PiAcpSession: a failed turn is rejected with exactly the words pi recorded, after retries too', async () => {
++  for (const errorMessage of [
++    'terminated',
++    'Stream ended without finish_reason',
++    '402: {"message":"Your credits ran out"}'
++  ]) {
++    const { proc, turn } = promptedSession()
++    proc.emit({ type: 'agent_start' })
++    reply(proc, '', { stopReason: 'error', errorMessage })
++    proc.emit({ type: 'auto_retry_end', success: false, finalError: errorMessage, attempt: 3 } as any)
++    proc.emit({ type: 'agent_settled' } as any)
++    await assert.rejects(turn, { message: errorMessage, code: -32603 })
++  }
++})
 -- 
 2.43.0
 

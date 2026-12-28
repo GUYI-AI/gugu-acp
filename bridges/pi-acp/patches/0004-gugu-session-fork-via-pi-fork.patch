@@ -1,42 +1,47 @@
-From 2bde5e8fa6f17dabf36cc4f66cd3531b23fdcc3b Mon Sep 17 00:00:00 2001
+From 776403feeedd9fd09f94940b1cc4fa2c49c0fbd1 Mon Sep 17 00:00:00 2001
 From: Ismael Oliva <isma.oliva@gmail.com>
 Date: Tue, 27 Oct 2026 17:20:29 +0000
 Subject: [PATCH] gugu: session/fork via pi --fork
 
 Why: Gugu's side chat and fork task on the chat (ACP) leg fork through
-session/fork; pi-acp does not advertise sessionCapabilities.fork, so Pi
-had no fork on that leg although the pi CLI can fork (pi --fork). This
-is upstream PR #171 as proposed: the adapter starts pi with
---fork <source file> --session-id <new id>, pi copies the file before
-extensions load, and the forking process keeps serving the fork for the
-client's first session/load.
+session/fork; pi-acp v0.0.36 does not advertise sessionCapabilities.fork,
+so Pi would have no fork on that leg although the pi CLI can fork
+(pi --fork). This is upstream PR #171 as merged, without the
+session/resume code that landed beside it on main.
 
-Upstream: svkozak/pi-acp#171 (by Ismael Oliva).
+Upstream: svkozak/pi-acp#171 (by Ismael Oliva), merged 2026-12-14, not in
+a release yet.
 
-Drop when: upstream releases session/fork.
+Drop when: the upstream tag this is built on contains #171.
 ---
- src/acp/agent.ts                    |  68 ++++++++++++++-
+ src/acp/agent.ts                    | 125 +++++++++++++++++--
  src/pi-rpc/process.ts               |   3 +
- test/component/session-fork.test.ts | 127 ++++++++++++++++++++++++++++
- 3 files changed, 196 insertions(+), 2 deletions(-)
+ test/component/session-fork.test.ts | 181 ++++++++++++++++++++++++++++
+ 3 files changed, 302 insertions(+), 7 deletions(-)
  create mode 100644 test/component/session-fork.test.ts
 
 diff --git a/src/acp/agent.ts b/src/acp/agent.ts
-index bb6af0a..743ac16 100644
+index f3895d0..3dde51d 100644
 --- a/src/acp/agent.ts
 +++ b/src/acp/agent.ts
-@@ -22,7 +22,9 @@ import {
-   type StopReason,
+@@ -23,12 +23,14 @@ import {
+   type SetSessionModeRequest,
+   type SetSessionModeResponse,
    type DeleteSessionRequest,
-   type DeleteSessionResponse,
--  type ContentBlock
-+  type ContentBlock,
+-  type DeleteSessionResponse
++  type DeleteSessionResponse,
 +  type ForkSessionRequest,
 +  type ForkSessionResponse
  } from '@agentclientprotocol/sdk'
  import { getAuthMethods } from './auth.js'
- import { SessionManager, type PiAcpSession } from './session.js'
-@@ -125,6 +127,7 @@ export class PiAcpAgent implements ACPAgent {
+ import { SessionManager, toToolCallLocations, toToolKind, type PiAcpSession } from './session.js'
+ import { SessionStore } from './session-store.js'
+-import { PiRpcProcess } from '../pi-rpc/process.js'
++import { PiRpcProcess, PiRpcSpawnError } from '../pi-rpc/process.js'
+ import { listPiSessions, findPiSession, readPiSessionTitle } from './pi-sessions.js'
+ import {
+   displayedCustomMessageText,
+@@ -151,9 +153,11 @@ export class PiAcpAgent implements ACPAgent {
    private readonly sessions = new SessionManager()
    private readonly store = new SessionStore()
    private readonly restoringSessions = new Map<string, Promise<PiAcpSession>>()
@@ -44,33 +49,59 @@ index bb6af0a..743ac16 100644
  
    dispose(): void {
      this.sessions.disposeAll()
-@@ -306,6 +309,7 @@ export class PiAcpAgent implements ACPAgent {
-           // **UNSTABLE** ACP capability used by Zed's codex-acp adapter.
++    this.freshForks.clear()
+   }
+ 
+   // Remember recent session cwd and use it as the default filter.
+@@ -314,7 +318,8 @@ export class PiAcpAgent implements ACPAgent {
            // Enables a native session picker in clients that support it.
            list: {},
-+          fork: {},
-           delete: {}
+           close: {},
+-          delete: {}
++          delete: {},
++          fork: {}
          }
        }
-@@ -489,6 +493,7 @@ export class PiAcpAgent implements ACPAgent {
+     }
+@@ -544,6 +549,7 @@ export class PiAcpAgent implements ACPAgent {
  
-   async prompt(params: PromptRequest): Promise<PromptResponse> {
+   private async runPrompt(params: PromptRequest): Promise<PromptResponse> {
      const session = await this.restoreSession(params.sessionId)
 +    this.freshForks.delete(params.sessionId)
  
      const { message, images } = promptToPiMessage(params.prompt)
  
-@@ -987,7 +992,8 @@ export class PiAcpAgent implements ACPAgent {
-     // If the client is re-loading a session that is already active, tear down the existing
-     // pi subprocess so we can start fresh and re-advertise commands reliably.
-     // (Some clients may call session/load when restoring from history.)
+@@ -986,6 +992,7 @@ export class PiAcpAgent implements ACPAgent {
+   }
+ 
+   async closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
++    this.freshForks.delete(params.sessionId)
+     this.sessions.close(params.sessionId)
+     return {}
+   }
+@@ -1030,10 +1037,17 @@ export class PiAcpAgent implements ACPAgent {
+       throw RequestError.invalidParams(`cwd must be an absolute path: ${params.cwd}`)
+     }
+ 
+-    // If the client is re-loading a session that is already active, tear down the existing
+-    // pi subprocess so we can start fresh and re-advertise commands reliably.
+-    // (Some clients may call session/load when restoring from history.)
 -    this.sessions.close(params.sessionId)
-+    // A session that was just forked is already running on its new file; attach to it instead.
-+    if (!this.freshForks.delete(params.sessionId)) this.sessions.close(params.sessionId)
++    // A restore already under way (e.g. after pi crashed) was started with another request's
++    // options; let it finish so this request's apply.
++    await this.restoringSessions.get(params.sessionId)?.catch(() => {})
++
++    // The first load of a just-forked session reattaches: its pi already runs on the new file.
++    // Otherwise tear down the existing pi subprocess so we can start fresh and re-advertise
++    // commands reliably. (Some clients may call session/load when restoring from history.)
++    const freshFork = this.freshForks.delete(params.sessionId)
++    const live = this.sessions.maybeGet(params.sessionId)
++    const reattach = freshFork && live !== undefined && !live.isClosed && live.cwd === params.cwd
++    if (!reattach) this.sessions.close(params.sessionId)
  
      this.lastSessionCwd = params.cwd
  
-@@ -1178,6 +1184,64 @@ export class PiAcpAgent implements ACPAgent {
+@@ -1212,8 +1226,97 @@ export class PiAcpAgent implements ACPAgent {
      return response
    }
  
@@ -80,8 +111,13 @@ index bb6af0a..743ac16 100644
 +    }
 +    const source = this.findStoredSession(params.sessionId)
 +    if (!source) throw RequestError.invalidParams(`Unknown sessionId: ${params.sessionId}`)
-+    if (realpathSync(source.cwd) !== realpathSync(params.cwd)) {
++    const sourceDir = realpathOrNull(source.cwd)
++    if (!sourceDir || sourceDir !== realpathOrNull(params.cwd)) {
 +      throw RequestError.invalidParams('A session can only be forked within its own project directory')
++    }
++    // pi writes a session's file with its first reply.
++    if (!existsSync(source.sessionFile)) {
++      throw RequestError.invalidParams('This session has nothing to fork yet; send a prompt first')
 +    }
 +
 +    // pi copies the file itself before it loads extensions, so the source session is
@@ -92,54 +128,97 @@ index bb6af0a..743ac16 100644
 +    let forkFile: string | null = null
 +    try {
 +      proc = await PiRpcProcess.spawn({
-+        cwd: source.cwd,
++        cwd: params.cwd,
 +        fork: { sessionPath: source.sessionFile, sessionId: forkId },
 +        piCommand: process.env.PI_ACP_PI_COMMAND
 +      })
-+      const state = (await proc.getState()) as any
++      const state = (await proc.getState()) as { sessionId?: unknown; sessionFile?: unknown } | null
 +      forkFile = typeof state?.sessionFile === 'string' ? state.sessionFile : null
 +      if (state?.sessionId !== forkId || !forkFile || forkFile === source.sessionFile) {
 +        throw new Error('pi did not create the forked session')
 +      }
-+      const configuration = await getSessionConfiguration(proc, { state })
++      const availableModels = (await proc.getAvailableModels()) as { models?: unknown } | null
++      // As in session/new, pi without models is effectively unauthenticated.
++      if (!Array.isArray(availableModels?.models) || availableModels.models.length === 0) {
++        throw RequestError.authRequired(
++          { authMethods: getAuthMethods() },
++          'Configure an API key or log in with an OAuth provider.'
++        )
++      }
++      const configuration = await getSessionConfiguration(proc, { state, availableModels })
 +      if (!readFileSync(source.sessionFile).equals(before)) {
 +        throw new Error('The session changed while it was being forked; try again once it is idle')
 +      }
 +
-+      this.store.upsert({ sessionId: forkId, cwd: source.cwd, sessionFile: forkFile })
-+      this.sessions.getOrCreate(forkId, {
-+        cwd: source.cwd,
++      // The fork is registered under the client's cwd so its first session/load reattaches.
++      this.store.upsert({ sessionId: forkId, cwd: params.cwd, sessionFile: forkFile })
++      const session = this.sessions.getOrCreate(forkId, {
++        cwd: params.cwd,
 +        mcpServers: params.mcpServers ?? [],
 +        conn: this.conn,
 +        proc,
-+        fileCommands: loadSlashCommands(source.cwd)
 +      })
 +      this.freshForks.add(forkId)
++      this.lastSessionCwd = params.cwd
++
++      // As for session/new, the client knows the session once the response is sent. A client that
++      // loads the fork next gets its history then; one that prompts right away still sees output.
++      const enableSkillCommands = getEnableSkillCommands(params.cwd)
++      setTimeout(() => {
++        session.announce()
++        void (async () => {
++          await session.publishContextUsage()
++          await this.publishAvailableCommands(forkId, await listPiCommands(session.proc), enableSkillCommands)
++        })()
++      }, 0)
 +      return { sessionId: forkId, ...configuration }
-+    } catch (e: any) {
++    } catch (e: unknown) {
 +      proc?.dispose()
-+      if (forkFile && forkFile !== source.sessionFile) {
++      // pi may have written the fork before the step that failed reported its file.
++      const written = forkFile ?? findPiSession(forkId)?.sessionFile
++      if (written && written !== source.sessionFile) {
 +        try {
-+          unlinkSync(forkFile)
++          unlinkSync(written)
 +        } catch {
 +          // the fork may not have been written yet
 +        }
 +      }
 +      this.store.delete(forkId)
 +      if (e instanceof RequestError) throw e
-+      if (e?.name === 'PiRpcSpawnError') throw RequestError.internalError({ code: e?.code }, String(e?.message))
-+      throw RequestError.internalError({}, String(e?.message ?? e))
++      const authRequired = maybeAuthRequiredError(e)
++      if (authRequired) throw authRequired
++      const message = e instanceof Error ? e.message : String(e)
++      if (e instanceof PiRpcSpawnError) throw RequestError.internalError({ code: e.code }, message)
++      throw RequestError.internalError({}, message)
 +    }
 +  }
 +
    async deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+     await this.restoringSessions.get(params.sessionId)?.catch(() => {})
++    this.freshForks.delete(params.sessionId)
+     this.sessions.close(params.sessionId)
      const stored = this.store.get(params.sessionId)
      const piSession = findPiSession(params.sessionId)
+@@ -1320,6 +1423,14 @@ async function getThinkingState(
+   }
+ }
+ 
++function realpathOrNull(path: string): string | null {
++  try {
++    return realpathSync(path)
++  } catch {
++    return null
++  }
++}
++
+ async function getSessionConfiguration(
+   proc: PiRpcProcess,
+   pre?: { state?: any | null; availableModels?: any | null }
 diff --git a/src/pi-rpc/process.ts b/src/pi-rpc/process.ts
-index 2abc0ba..998dab8 100644
+index f092013..1b8905d 100644
 --- a/src/pi-rpc/process.ts
 +++ b/src/pi-rpc/process.ts
-@@ -104,6 +104,8 @@ type SpawnParams = {
+@@ -129,6 +129,8 @@ type SpawnParams = {
    piCommand?: string
    /** If set, pi will persist the session to this exact file (via `--session <path>`). */
    sessionPath?: string
@@ -148,7 +227,7 @@ index 2abc0ba..998dab8 100644
  }
  
  export class PiRpcProcess {
-@@ -168,6 +170,7 @@ export class PiRpcProcess {
+@@ -259,6 +261,7 @@ export class PiRpcProcess {
      // (e.g. MCP extensions, prompt templates for workflows).
      const args = ['--mode', 'rpc', '--no-themes']
      if (params.sessionPath) args.push('--session', params.sessionPath)
@@ -158,136 +237,190 @@ index 2abc0ba..998dab8 100644
      const start = shouldUseShellForPiCommand(cmd) ? crossSpawn : spawn
 diff --git a/test/component/session-fork.test.ts b/test/component/session-fork.test.ts
 new file mode 100644
-index 0000000..e33079f
+index 0000000..f01b485
 --- /dev/null
 +++ b/test/component/session-fork.test.ts
-@@ -0,0 +1,127 @@
-+import test from 'node:test'
+@@ -0,0 +1,181 @@
++import test, { type TestContext } from 'node:test'
 +import assert from 'node:assert/strict'
-+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
++import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 +import { tmpdir } from 'node:os'
 +import { join } from 'node:path'
++import { RequestError } from '@agentclientprotocol/sdk'
 +
 +import { PiAcpAgent } from '../../src/acp/agent.js'
 +import { PiRpcProcess } from '../../src/pi-rpc/process.js'
 +import { FakeAgentSideConnection, FakePiRpcProcess, asAgentConn } from '../helpers/fakes.js'
 +
-+type SpawnCall = { sessionPath?: string; fork?: { sessionPath: string; sessionId: string } }
++type SpawnParams = Parameters<typeof PiRpcProcess.spawn>[0]
 +
-+function setup() {
++class ForkPiProcess extends FakePiRpcProcess {
++  disposed = false
++  models: unknown[] = [{ provider: 'test', id: 'model', name: 'model' }]
++  stateError: Error | null = null
++
++  constructor(
++    private readonly state: { sessionId?: string; sessionFile?: string },
++    private readonly options: { onFork?: () => void } = {}
++  ) {
++    super()
++  }
++
++  override async getState() {
++    if (this.stateError) throw this.stateError
++    return { ...this.state, thinkingLevel: 'medium' }
++  }
++
++  override async getAvailableModels() {
++    return { models: this.models }
++  }
++
++  dispose() {
++    this.disposed = true
++  }
++}
++
++function setup(
++  t: TestContext,
++  opts: { onFork?: (source: string) => void; configure?: (p: ForkPiProcess) => void } = {}
++) {
 +  const root = mkdtempSync(join(tmpdir(), 'pi-acp-fork-'))
 +  const project = join(root, 'project')
 +  const sessions = join(root, 'agent', 'sessions', '--project--')
 +  mkdirSync(project, { recursive: true })
 +  mkdirSync(sessions, { recursive: true })
++  const header = (id: string) =>
++    JSON.stringify({ type: 'session', version: 3, id, timestamp: '2026-10-27T00:00:00Z', cwd: project })
 +  const source = join(sessions, '0000_source.jsonl')
-+  writeFileSync(
-+    source,
-+    JSON.stringify({ type: 'session', version: 3, id: 'source', timestamp: '2026-10-27T00:00:00.000Z', cwd: project }) +
-+      '\n'
-+  )
-+  return { root, project, sessions, source }
-+}
++  writeFileSync(source, header('source') + '\n')
 +
-+async function withAgent(
-+  fn: (
-+    ctx: ReturnType<typeof setup> & { agent: PiAcpAgent; spawns: SpawnCall[]; procs: FakePiRpcProcess[] }
-+  ) => Promise<void>,
-+  onFork?: (ctx: ReturnType<typeof setup>) => void
-+) {
-+  const ctx = setup()
-+  const env = { home: process.env.HOME, agentDir: process.env.PI_CODING_AGENT_DIR }
-+  process.env.HOME = ctx.root
-+  process.env.PI_CODING_AGENT_DIR = join(ctx.root, 'agent')
-+  const originalSpawn = PiRpcProcess.spawn
-+  const spawns: SpawnCall[] = []
-+  const procs: FakePiRpcProcess[] = []
-+  ;(PiRpcProcess as any).spawn = async (params: SpawnCall) => {
++  // A home per test keeps one test's session map from leaking into the next; Windows reads USERPROFILE.
++  const previousEnv = {
++    home: process.env.HOME,
++    userProfile: process.env.USERPROFILE,
++    agentDir: process.env.PI_CODING_AGENT_DIR
++  }
++  process.env.HOME = root
++  process.env.USERPROFILE = root
++  process.env.PI_CODING_AGENT_DIR = join(root, 'agent')
++
++  const spawns: SpawnParams[] = []
++  const procs: ForkPiProcess[] = []
++  t.mock.method(PiRpcProcess, 'spawn', async (params: SpawnParams) => {
 +    spawns.push(params)
-+    const proc = new FakePiRpcProcess() as any
-+    const file = params.fork ? join(ctx.sessions, `0001_${params.fork.sessionId}.jsonl`) : params.sessionPath
++    let file = params.sessionPath
 +    if (params.fork) {
-+      copyFileSync(params.fork.sessionPath, file!)
-+      onFork?.(ctx)
++      // Like pi, the fork is a copy of the source under the new id.
++      file = join(sessions, `0001_${params.fork.sessionId}.jsonl`)
++      writeFileSync(file, header(params.fork.sessionId) + '\n')
++      opts.onFork?.(source)
 +    }
-+    proc.getState = async () => ({ sessionId: params.fork?.sessionId, sessionFile: file, thinkingLevel: 'medium' })
-+    proc.disposed = false
-+    proc.dispose = () => {
-+      proc.disposed = true
-+    }
++    const proc = new ForkPiProcess({ sessionId: params.fork?.sessionId, sessionFile: file })
++    opts.configure?.(proc)
 +    procs.push(proc)
-+    return proc
-+  }
-+  try {
-+    const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
-+    await fn({ ...ctx, agent, spawns, procs })
-+  } finally {
-+    PiRpcProcess.spawn = originalSpawn
-+    if (env.home === undefined) delete process.env.HOME
-+    else process.env.HOME = env.home
-+    if (env.agentDir === undefined) delete process.env.PI_CODING_AGENT_DIR
-+    else process.env.PI_CODING_AGENT_DIR = env.agentDir
-+  }
++    return proc as unknown as PiRpcProcess
++  })
++
++  const conn = new FakeAgentSideConnection()
++  const agent = new PiAcpAgent(asAgentConn(conn))
++  t.after(() => {
++    agent.dispose()
++    for (const [key, value] of [
++      ['HOME', previousEnv.home],
++      ['USERPROFILE', previousEnv.userProfile],
++      ['PI_CODING_AGENT_DIR', previousEnv.agentDir]
++    ] as const) {
++      if (value === undefined) delete process.env[key]
++      else process.env[key] = value
++    }
++    rmSync(root, { recursive: true, force: true })
++  })
++  const forkFiles = () => readdirSync(sessions).filter(f => f.startsWith('0001_'))
++  return { root, project, source, conn, agent, spawns, procs, forkFiles }
 +}
 +
-+test('PiAcpAgent: initialize advertises session/fork', async () => {
-+  const agent = new PiAcpAgent(asAgentConn(new FakeAgentSideConnection()))
-+  const res = await agent.initialize({ protocolVersion: 1 } as any)
-+  assert.deepEqual((res.agentCapabilities as any).sessionCapabilities.fork, {})
++const fork = (agent: PiAcpAgent, cwd: string) =>
++  agent.unstable_forkSession({ sessionId: 'source', cwd, mcpServers: [] })
++
++test('initialize advertises session/fork', async t => {
++  const { agent } = setup(t)
++  const res = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} })
++  assert.deepEqual(res.agentCapabilities?.sessionCapabilities?.fork, {})
 +})
 +
-+test('PiAcpAgent: forkSession lets pi copy the session and keeps that process for the first load', async () => {
-+  await withAgent(async ({ agent, spawns, procs, project, source }) => {
-+    const before = readFileSync(source)
-+    const res = await agent.unstable_forkSession({ sessionId: 'source', cwd: project, mcpServers: [] } as any)
++test('session/fork lets pi copy the session and keeps that process for the first load', async t => {
++  const { agent, spawns, procs, project, source } = setup(t)
++  const before = readFileSync(source)
++  const res = await fork(agent, project)
 +
-+    assert.notEqual(res.sessionId, 'source')
-+    assert.deepEqual(spawns, [
-+      {
-+        cwd: project,
-+        fork: { sessionPath: source, sessionId: res.sessionId },
-+        piCommand: process.env.PI_ACP_PI_COMMAND
-+      }
-+    ])
-+    assert.ok(res.modes)
-+    assert.ok(readFileSync(source).equals(before))
++  assert.notEqual(res.sessionId, 'source')
++  assert.deepEqual(spawns, [
++    { cwd: project, fork: { sessionPath: source, sessionId: res.sessionId }, piCommand: process.env.PI_ACP_PI_COMMAND }
++  ])
++  assert.ok(res.modes)
++  assert.ok(readFileSync(source).equals(before))
 +
-+    await agent.loadSession({ sessionId: res.sessionId, cwd: project, mcpServers: [] } as any)
-+    assert.equal(spawns.length, 1)
-+    assert.equal((procs[0] as any).disposed, false)
++  await agent.loadSession({ sessionId: res.sessionId, cwd: project, mcpServers: [] })
++  assert.equal(spawns.length, 1)
++  assert.equal(procs[0]?.disposed, false)
 +
-+    // Later loads are reloads and get a fresh process as before.
-+    await agent.loadSession({ sessionId: res.sessionId, cwd: project, mcpServers: [] } as any)
-+    assert.equal(spawns.length, 2)
-+    assert.equal((procs[0] as any).disposed, true)
-+  })
++  // Later loads are reloads and get a fresh process as before.
++  await agent.loadSession({ sessionId: res.sessionId, cwd: project, mcpServers: [] })
++  assert.equal(spawns.length, 2)
++  assert.equal(procs[0]?.disposed, true)
 +})
 +
-+test('PiAcpAgent: forkSession removes the copy if the source changed meanwhile', async () => {
-+  await withAgent(
-+    async ({ agent, procs, project, sessions }) => {
-+      await assert.rejects(
-+        agent.unstable_forkSession({ sessionId: 'source', cwd: project, mcpServers: [] } as any),
-+        (e: any) => /changed while it was being forked/.test(e.message)
-+      )
-+      assert.equal((procs[0] as any).disposed, true)
-+      assert.deepEqual(
-+        readdirSync(sessions).filter(f => f.startsWith('0001_')),
-+        []
-+      )
-+    },
-+    ({ source }) => appendFileSync(source, '{"type":"message"}\n')
++test('a forked session can be prompted right away', async t => {
++  const { agent, procs, project } = setup(t)
++  const { sessionId } = await fork(agent, project)
++  await new Promise(resolve => setTimeout(resolve, 0))
++
++  const running = agent.prompt({ sessionId, prompt: [{ type: 'text', text: 'go on' }] })
++  await new Promise(resolve => setImmediate(resolve))
++  procs[0]?.emit({ type: 'agent_settled' })
++
++  assert.equal((await running).stopReason, 'end_turn')
++  assert.deepEqual(
++    procs[0]?.prompts.map(p => p.message),
++    ['go on']
 +  )
 +})
 +
-+test('PiAcpAgent: forkSession refuses another project directory', async () => {
-+  await withAgent(async ({ agent, spawns, root }) => {
-+    await assert.rejects(
-+      agent.unstable_forkSession({ sessionId: 'source', cwd: root, mcpServers: [] } as any),
-+      (e: any) => /own project directory/.test(JSON.stringify(e.data))
-+    )
-+    assert.equal(spawns.length, 0)
++test('session/fork removes the copy if the source changed meanwhile', async t => {
++  const { agent, procs, project, forkFiles } = setup(t, {
++    onFork: source => appendFileSync(source, '{"type":"message"}\n')
 +  })
++  await assert.rejects(
++    fork(agent, project),
++    (e: unknown) => e instanceof RequestError && /changed while it was being forked/.test(e.message)
++  )
++  assert.equal(procs[0]?.disposed, true)
++  assert.deepEqual(forkFiles(), [])
++})
++
++test('session/fork removes a copy pi wrote before failing', async t => {
++  const { agent, project, forkFiles } = setup(t, {
++    configure: p => (p.stateError = new Error('pi stopped answering'))
++  })
++  await assert.rejects(fork(agent, project), /pi stopped answering/)
++  assert.deepEqual(forkFiles(), [])
++})
++
++test('session/fork asks for authentication when pi has no models', async t => {
++  const { agent, project, forkFiles } = setup(t, { configure: p => (p.models = []) })
++  const authRequired = RequestError.authRequired().code
++  await assert.rejects(fork(agent, project), (e: unknown) => e instanceof RequestError && e.code === authRequired)
++  assert.deepEqual(forkFiles(), [])
++})
++
++test('session/fork refuses another project directory or a session with nothing saved yet', async t => {
++  const { agent, spawns, root, project, source } = setup(t)
++  const invalidParams = (e: unknown) => e instanceof RequestError && e.code === -32602
++
++  await assert.rejects(fork(agent, root), invalidParams)
++  rmSync(source)
++  await assert.rejects(fork(agent, project), invalidParams)
++  assert.equal(spawns.length, 0)
 +})
 -- 
 2.43.0
