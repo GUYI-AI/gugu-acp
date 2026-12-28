@@ -217,6 +217,18 @@
               "how": "abc (CI, upstream v0.101.0)"
             }
           ]
+        },
+        {
+          "version": "1.7.8",
+          "upstreamTag": "v0.101.0",
+          "cliFrom": "2.1.358",
+          "verified": [
+            {
+              "cli": "2.1.358",
+              "at": "2026-12-28",
+              "how": "abc (CI, upstream v0.101.0)"
+            }
+          ]
         }
       ]
     }
